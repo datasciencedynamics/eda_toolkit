@@ -446,17 +446,29 @@ def _qq_plot(
     )
 
     # ---------------------------
-    # Reference line (theoretical only)
+    # Reference line
     # ---------------------------
-    if qq_type == "theoretical" and show_reference:
-        ax.plot(
-            [osm.min(), osm.max()],
-            [osm.min(), osm.max()],
-            linestyle="--",
-            color=color,
-            alpha=0.5,
-            label=f"{label} reference",
-        )
+    if show_reference:
+        if qq_type == "theoretical":
+            ax.plot(
+                [osm.min(), osm.max()],
+                [osm.min(), osm.max()],
+                linestyle="--",
+                color=color,
+                alpha=0.5,
+                label=f"{label} reference",
+            )
+        else:  # empirical: y = x across the shared range of both samples
+            lo = min(osm.min(), osr.min())
+            hi = max(osm.max(), osr.max())
+            ax.plot(
+                [lo, hi],
+                [lo, hi],
+                linestyle="--",
+                color="gray",
+                alpha=0.7,
+                label="y = x",
+            )
 
     # ---------------------------
     # Formatting

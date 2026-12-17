@@ -527,3 +527,51 @@ def test_adjust_pvalues_does_not_mutate_input():
     before = pm.copy()
     _adjust_pvalues(pm, "bonferroni")
     pd.testing.assert_frame_equal(pm, before)
+
+
+def test_qq_plot_empirical_draws_identity_line(fig_ax):
+    _, ax = fig_ax
+    data = np.random.normal(loc=0, size=50)
+    ref = np.random.normal(loc=5, size=50)
+
+    _qq_plot(
+        ax=ax,
+        data=data,
+        dist_obj=None,
+        params=(),
+        label="emp",
+        scale="linear",
+        label_fontsize=10,
+        tick_fontsize=10,
+        qq_type="empirical",
+        reference_data=ref,
+    )
+
+    lines = ax.get_lines()
+    assert len(lines) == 1
+    xs, ys = lines[0].get_data()
+    assert np.allclose(xs, ys)
+    lo = min(data.min(), ref.min())
+    hi = max(data.max(), ref.max())
+    # identity line spans the shared range of both samples' plotted quantiles
+    assert xs[0] >= lo and xs[1] <= hi
+    assert xs[0] <= min(np.quantile(data, 0.01), np.quantile(ref, 0.01))
+    assert xs[1] >= max(np.quantile(data, 0.99), np.quantile(ref, 0.99))
+
+
+def test_qq_plot_empirical_no_line_when_disabled(fig_ax):
+    _, ax = fig_ax
+    _qq_plot(
+        ax=ax,
+        data=np.random.normal(size=50),
+        dist_obj=None,
+        params=(),
+        label="emp",
+        scale="linear",
+        label_fontsize=10,
+        tick_fontsize=10,
+        qq_type="empirical",
+        reference_data=np.random.normal(size=50),
+        show_reference=False,
+    )
+    assert len(ax.get_lines()) == 0

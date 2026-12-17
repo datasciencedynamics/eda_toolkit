@@ -4681,6 +4681,7 @@ def distribution_gof_plots(
     xlim: Optional[Tuple[float, float]] = None,
     ylim: Optional[Tuple[float, float]] = None,
     show_reference: bool = True,
+    label: Optional[str] = None,
     label_fontsize: int = 10,
     tick_fontsize: int = 10,
     legend_loc: str = "best",
@@ -4760,8 +4761,14 @@ def distribution_gof_plots(
         ensure consistent scaling.
 
     show_reference : bool, default=True
-        Whether to draw a reference (identity) line on theoretical QQ plots.
-        Ignored for empirical QQ plots.
+        Whether to draw a reference line on QQ plots. Theoretical QQ plots get
+        one line per fitted distribution. Empirical QQ plots get a single
+        y = x identity line spanning the shared range of both samples; points
+        on it mean the two samples have matching quantiles.
+
+    label : str, optional
+        Legend label for the points on empirical QQ plots. Defaults to `var`.
+        Ignored for theoretical QQ plots, which are labeled by distribution.
 
     label_fontsize : int, default=10
         Font size for axis labels and titles.
@@ -4810,10 +4817,9 @@ def distribution_gof_plots(
 
     Notes
     -----
-    - Reference lines are drawn only for theoretical QQ plots and only when
-    `show_reference=True`.
-    - Empirical QQ plots compare matched quantiles between samples and do not
-    assume a 1:1 identity line.
+    - Reference lines are drawn only when `show_reference=True`.
+    - Empirical QQ plots compare matched quantiles between two samples. They
+    are drawn once, independent of `dist`, with a y = x identity line.
     - Axis limits (`xlim`, `ylim`) are applied after plotting all distributions to
     maintain comparability across fits.
     """
@@ -4886,7 +4892,32 @@ def distribution_gof_plots(
     # -------------------------
     for ax, plot_type in zip(axes, plot_types):
 
+        # Empirical QQ compares two samples; no distribution is involved,
+        # so draw it once rather than once per entry in `dist`.
+        if plot_type == "qq" and qq_type == "empirical":
+            if xlim is not None:
+                ax.set_xlim(xlim)
+            if ylim is not None:
+                ax.set_ylim(ylim)
+
+            _qq_plot(
+                ax=ax,
+                data=data,
+                dist_obj=None,
+                params=(),
+                label=label if label is not None else var,
+                scale=scale,
+                label_fontsize=label_fontsize,
+                tick_fontsize=tick_fontsize,
+                qq_type=qq_type,
+                reference_data=np.asarray(reference_data),
+                show_reference=show_reference,
+                color=None,
+            )
+
         for i, d in enumerate(dist):
+            if plot_type == "qq" and qq_type == "empirical":
+                break
             color = palette.get(d) if palette else None
             dist_obj, params = _fit_distribution(data, d, fit_method)
 

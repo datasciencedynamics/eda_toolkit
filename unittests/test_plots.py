@@ -2700,3 +2700,34 @@ def test_flex_corr_matrix_default_colors_the_correlations(sample_missing_datafra
     expected = flex_corr_matrix(sample_missing_dataframe, return_corr=True).to_numpy()
     assert np.allclose(np.sort(plotted), np.sort(expected.ravel()))
     assert plotted.max() <= 1.0 + 1e-9
+
+
+def test_distribution_gof_empirical_qq_single_call_with_var_label(
+    gof_df, reference_data
+):
+    with patch("eda_toolkit.plots._qq_plot") as mock_qq:
+        distribution_gof_plots(
+            df=gof_df,
+            var="x",
+            dist=["norm", "lognorm"],
+            plot_types="qq",
+            qq_type="empirical",
+            reference_data=reference_data,
+        )
+
+        assert mock_qq.call_count == 1
+        assert mock_qq.call_args.kwargs["label"] == "x"
+
+
+def test_distribution_gof_empirical_qq_custom_label(gof_df, reference_data):
+    with patch("eda_toolkit.plots._qq_plot") as mock_qq:
+        distribution_gof_plots(
+            df=gof_df,
+            var="x",
+            plot_types="qq",
+            qq_type="empirical",
+            reference_data=reference_data,
+            label="Group A vs Group B",
+        )
+
+        assert mock_qq.call_args.kwargs["label"] == "Group A vs Group B"
