@@ -1748,6 +1748,59 @@ def _df_mem_mb(obj: Any) -> Optional[float]:
         return None
 
 
+def _data_roots(obj: Any) -> List[Any]:
+    """
+    The arrays that actually hold a pandas object's data: for each internal
+    block, the root array its values are a view of. Several pandas objects
+    (a DataFrame, a Series taken from it, a display cache's copy) can share
+    these, so the data stays in memory until all of them are gone.
+    """
+    roots: List[Any] = []
+    if isinstance(obj, np.ndarray):
+        blocks_values = [obj]
+    else:
+        try:
+            blocks_values = [getattr(b, "values", None) for b in obj._mgr.blocks]
+        except Exception:
+            return roots
+    for v in blocks_values:
+        if v is None:
+            continue
+        if not isinstance(v, np.ndarray):
+            # Extension arrays (for example Categorical) keep a NumPy array inside
+            inner = getattr(v, "_ndarray", None)
+            if not isinstance(inner, np.ndarray):
+                inner = getattr(v, "_codes", None)
+            if isinstance(inner, np.ndarray):
+                v = inner
+        if isinstance(v, np.ndarray):
+            while isinstance(v.base, np.ndarray):
+                v = v.base
+        roots.append(v)
+    return roots
+
+
+def _shares_data(obj: Any, root_ids: set) -> bool:
+    """True if `obj` (DataFrame, Series, or array) holds any of `root_ids`."""
+    if not root_ids or not isinstance(obj, (pd.DataFrame, pd.Series, np.ndarray)):
+        return False
+    return any(id(r) in root_ids for r in _data_roots(obj))
+
+
+# Google Colab keeps the most recently displayed DataFrame for its
+# "Convert this dataframe to an interactive table" button. The module is only
+# read if Colab has already loaded it; it is never imported here.
+_COLAB_TABLE_MODULE = "google.colab._interactive_table_hint_button"
+_COLAB_TABLE_ATTR = "_last_noninteractive_df"
+_COLAB_TABLE_REASON = "Google Colab interactive table button (last displayed DataFrame)"
+
+
+def _colab_table_registry() -> Optional[Dict[Any, Any]]:
+    module = sys.modules.get(_COLAB_TABLE_MODULE)
+    registry = getattr(module, _COLAB_TABLE_ATTR, None) if module else None
+    return registry if isinstance(registry, dict) else None
+
+
 # ---------------------------------------------
 # DataFrame creation tracking (IPython/Jupyter)
 # ---------------------------------------------
@@ -2015,7 +2068,9 @@ def del_inactive_dataframes(
     include_ipython_cache : bool, default False
         If True, treat IPython output-cache references to DataFrames (`_`, `__`,
         `___`, `_<number>`, and the matching `Out` entries) as deletable, so the
-        memory they hold can be released. Only applies to the notebook's own
+        memory they hold can be released. In Google Colab, this also releases
+        the copy Colab keeps of the last displayed DataFrame for its
+        "interactive table" button. Only applies to the notebook's own
         namespace; has no effect in plain Python.
         If False, these names are ignored. A DataFrame that stays alive only
         because the cache holds it is reported under "still referenced".
@@ -2087,6 +2142,9 @@ def del_inactive_dataframes(
           (dataframe, column, from, to, current_mb, estimated_mb, saves_mb, lossy)
         - "dtype_suggestions": {dataframe name: {column: dtype}} with the
           lossless suggestions only
+        - "colab_released": {"entries": count, "freed": bool or None, "mb":
+          size or None} for Google Colab's copy of the last displayed
+          DataFrame, released when include_ipython_cache=True
         - "used_rich": bool indicating whether Rich output was used
         - "memory": dict with DataFrame memory (and optional RSS and available
           RAM) when track_memory=True
@@ -2172,8 +2230,34 @@ def del_inactive_dataframes(
             last = getattr(shell, "last_execution_result", None)
             if last is not None and getattr(last, "result", None) is obj:
                 reasons.append("IPython previous cell result")
+        registry = _colab_table_registry()
+        if registry is not None and any(v is obj for v in list(registry.values())):
+            reasons.append(_COLAB_TABLE_REASON)
         if not reasons:
             reasons.append("another object (for example a list, dict, or attribute)")
+        return reasons
+
+    def describe_data_holders(live: set) -> List[str]:
+        """The DataFrame is gone, but its data is still shared by something."""
+        reasons = []
+        for n, v in list(ns.items()):
+            if _shares_data(v, live):
+                reasons.append(f"variable '{n}' (shares its data)")
+        if out_cache is not None:
+            reasons += [
+                f"IPython output cache Out[{k}] (shares its data)"
+                for k, v in list(out_cache.items())
+                if _shares_data(v, live)
+            ]
+        registry = _colab_table_registry()
+        if registry is not None and any(
+            _shares_data(v, live) for v in list(registry.values())
+        ):
+            reasons.append(_COLAB_TABLE_REASON)
+        if not reasons:
+            reasons.append(
+                "another object that shares its data (for example a view or a cache)"
+            )
         return reasons
 
     # Memory snapshot before
@@ -2232,12 +2316,25 @@ def del_inactive_dataframes(
     still_referenced: Dict[str, List[str]] = {}
     freed_mb = 0.0
 
-    if del_dataframes and not dry_run and to_delete:
-        # Weak references let us check afterward whether each object was freed
-        # without keeping it alive ourselves.
-        refs: Dict[int, Any] = {}
-        names_by_id: Dict[int, List[str]] = {}
-        size_by_obj: Dict[int, Optional[float]] = {}
+    ran_deletion = del_dataframes and not dry_run
+
+    # Weak references let us check afterward whether each object, and the
+    # arrays holding its data, were freed without keeping them alive.
+    # Checking the data matters: another object (a view, a Series taken from
+    # the DataFrame, a display cache) can keep the data alive after the
+    # DataFrame object itself is gone.
+    refs: Dict[int, Any] = {}
+    root_refs: Dict[int, List[Any]] = {}
+    names_by_id: Dict[int, List[str]] = {}
+    size_by_obj: Dict[int, Optional[float]] = {}
+
+    def live_root_ids(key: Optional[int] = None) -> set:
+        keys = [key] if key is not None else list(root_refs)
+        return {
+            id(r()) for k in keys for r in root_refs.get(k, []) if r() is not None
+        }
+
+    if ran_deletion and to_delete:
         for name in to_delete:
             obj = ns[name]
             key = id(obj)
@@ -2247,7 +2344,15 @@ def del_inactive_dataframes(
                     refs[key] = weakref.ref(obj)
                 except TypeError:  # pragma: no cover
                     refs[key] = None
+                root_refs[key] = []
+                for root in _data_roots(obj):
+                    try:
+                        root_refs[key].append(weakref.ref(root))
+                    except TypeError:
+                        pass
+                root = None
                 size_by_obj[key] = sizes_mb.get(name) if track_memory else None
+        obj = None
 
         for name in to_delete:
             if name in ns:
@@ -2277,32 +2382,78 @@ def del_inactive_dataframes(
             if last is not None and id(getattr(last, "result", None)) in names_by_id:
                 last.result = None
             last = None
-        obj = None
 
-        if run_gc:
-            gc.collect()
+    # Google Colab keeps the last displayed DataFrame for its "interactive
+    # table" button, as a separate object that shares the data. Like the
+    # output cache, release it, unless it shares data with a DataFrame that
+    # is kept (releasing it then would free nothing).
+    colab_released: Dict[str, Any] = {"entries": 0, "freed": None, "mb": None}
+    colab_refs: List[Any] = []
+    colab_mb = 0.0
+    if ran_deletion and include_ipython_cache and in_shell_ns:
+        registry = _colab_table_registry()
+        if registry:
+            kept_roots = set()
+            for n in df_names(ns):
+                kept_roots |= {id(r) for r in _data_roots(ns[n])}
+            deleted_roots = live_root_ids()
+            for k, v in list(registry.items()):
+                if _shares_data(v, kept_roots):
+                    continue
+                # Count its size only if it is not the data of a DataFrame
+                # deleted in this call (that size is already counted)
+                if track_memory and not _shares_data(v, deleted_roots):
+                    colab_mb += _df_mem_mb(v) or 0.0
+                for root in _data_roots(v):
+                    try:
+                        colab_refs.append(weakref.ref(root))
+                    except TypeError:
+                        pass
+                root = None
+                registry.pop(k, None)
+                colab_released["entries"] += 1
+            v = None
+        registry = None
 
-        for key, names in names_by_id.items():
-            ref = refs.get(key)
-            alive = ref() if ref is not None else None
-            if ref is not None and alive is None:
-                freed.extend(names)
-                freed_mb += size_by_obj.get(key) or 0.0
+    if run_gc and (deleted or colab_released["entries"]):
+        gc.collect()
+
+    for key, names in names_by_id.items():
+        ref = refs.get(key)
+        alive = ref() if ref is not None else None
+        data_alive = live_root_ids(key)
+        if ref is not None and alive is None and not data_alive:
+            freed.extend(names)
+            freed_mb += size_by_obj.get(key) or 0.0
+        else:
+            if alive is not None:
+                reasons = describe_referrers(alive)
+            elif data_alive:
+                reasons = describe_data_holders(data_alive)
             else:
-                reasons = (
-                    describe_referrers(alive)
-                    if alive is not None
-                    else ["unknown (object does not support weak references)"]
-                )
-                for name in names:
-                    still_referenced[name] = reasons
-            alive = None
+                reasons = ["unknown (object does not support weak references)"]
+            for name in names:
+                still_referenced[name] = reasons
+        alive = None
+
+    if colab_released["entries"]:
+        colab_released["freed"] = all(r() is None for r in colab_refs)
+        if track_memory:
+            colab_released["mb"] = colab_mb
+            if colab_released["freed"]:
+                freed_mb += colab_mb
 
     deleted = sorted(deleted)
     freed = sorted(freed)
 
     # Remaining
     remaining = df_names(ns) if plan else []
+
+    # Memory snapshot after (before the dtype estimate, whose temporary work
+    # would otherwise inflate the "after" readings)
+    mem_after_proc = get_process_mem_mb() if (track_memory and want_rss) else None
+    mem_after_avail = get_available_mb() if (track_memory and want_rss) else None
+    mem_after_df = total_df_mb(ns) if track_memory else None
 
     # Column type savings for the DataFrames that are kept
     dtype_savings: List[Dict[str, Any]] = []
@@ -2325,11 +2476,6 @@ def del_inactive_dataframes(
     lossy_mb = sum(r["saves_mb"] for r in dtype_savings if r["lossy"])
     # Display at most 15 rows, skipping columns whose savings round to zero
     shown_dtype_rows = [r for r in dtype_savings if r["saves_mb"] >= 0.05][:15]
-
-    # Memory snapshot after
-    mem_after_proc = get_process_mem_mb() if (track_memory and want_rss) else None
-    mem_after_avail = get_available_mb() if (track_memory and want_rss) else None
-    mem_after_df = total_df_mb(ns) if track_memory else None
 
     memory = None
     if track_memory:
@@ -2490,6 +2636,25 @@ def del_inactive_dataframes(
                 table.add_row(label, f"{b:,.1f}", f"{a:,.1f}", f"{d:+,.1f}")
         return table
 
+    def colab_line() -> str:
+        state = "freed" if colab_released["freed"] else "its data is still held elsewhere"
+        size = (
+            f", {colab_released['mb']:,.1f} MB"
+            if colab_released["mb"] is not None and colab_released["freed"]
+            else ""
+        )
+        return (
+            "Released Google Colab's copy of the last displayed DataFrame "
+            f"({state}{size})."
+        )
+
+    def freed_message(mb: float) -> str:
+        return (
+            f"Freed by Python (confirmed): {mb:,.1f} MB. Python can reuse this "
+            "memory right away; the operating system may not show it in Process "
+            "RSS or Available RAM until later."
+        )
+
     def plain_rule(title: str) -> None:
         print("\n" + "=" * len(title))
         print(title)
@@ -2533,10 +2698,8 @@ def del_inactive_dataframes(
                 print(f"{label}: (unavailable)")
             else:
                 print(f"{label}: {b:,.1f} -> {a:,.1f} ({d:+,.1f})")
-        if deleted:
-            print(f"Confirmed freed by deletion: {mem['freed_mb']:,.1f} MB")
-
-    ran_deletion = del_dataframes and not dry_run
+        if deleted or colab_released["entries"]:
+            print(freed_message(mem["freed_mb"]))
 
     if verbose:
         if used_rich:
@@ -2573,16 +2736,19 @@ def del_inactive_dataframes(
                         )
                     else:
                         console.print("[dim]No DataFrames were deleted.[/dim]")
+                    if colab_released["entries"]:
+                        console.print(colab_line(), markup=False, highlight=False)
                     if still_referenced:
                         console.print(make_rich_still_table())
                         if not include_ipython_cache and any(
-                            "IPython" in r
+                            "IPython" in r or "Colab" in r
                             for rs in still_referenced.values()
                             for r in rs
                         ):
                             console.print(
                                 "[dim]Rerun with include_ipython_cache=True to "
-                                "release DataFrames held by the output cache.[/dim]"
+                                "release DataFrames held by the notebook's display "
+                                "caches.[/dim]"
                             )
                 console.rule("[bold green]Remaining DataFrames[/bold green]")
                 console.print(
@@ -2591,9 +2757,12 @@ def del_inactive_dataframes(
             if track_memory and memory is not None:
                 console.rule("[bold blue]Memory[/bold blue]")
                 console.print(make_rich_memory_table(memory))
-                if deleted:
+                if deleted or colab_released["entries"]:
                     console.print(
-                        f"Confirmed freed by deletion: {memory['freed_mb']:,.1f} MB"
+                        freed_message(memory["freed_mb"]),
+                        soft_wrap=True,
+                        markup=False,
+                        highlight=False,
                     )
             if suggest_dtypes:
                 console.rule("[bold magenta]Column Types[/bold magenta]")
@@ -2622,6 +2791,8 @@ def del_inactive_dataframes(
                 else:
                     plain_rule("Deleted DataFrames")
                     plain_list("Deleted DataFrames:", deleted)
+                    if colab_released["entries"]:
+                        print(colab_line())
                     if still_referenced:
                         print("Deleted but still in memory:")
                         for n in sorted(still_referenced):
@@ -2644,6 +2815,7 @@ def del_inactive_dataframes(
         "created": created_info,
         "dtype_savings": dtype_savings,
         "dtype_suggestions": dtype_suggestions,
+        "colab_released": colab_released,
         "used_rich": used_rich,
         "memory": memory,
     }

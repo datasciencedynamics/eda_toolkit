@@ -1931,6 +1931,101 @@ def test_ipython_output_cache_released():
         interactiveshell.InteractiveShell.clear_instance()
 
 
+def test_series_view_keeps_data_and_is_reported():
+    big = pd.DataFrame(np.random.rand(1000, 3))
+    ns = {"big": big, "col": big.iloc[:, 0]}  # Series sharing big's data
+    del big
+
+    result = del_inactive_dataframes(
+        dfs_to_keep=[], del_dataframes=True, namespace=ns, verbose=False
+    )
+
+    assert result["deleted"] == ["big"]
+    assert result["freed"] == []
+    assert result["still_referenced"]["big"] == ["variable 'col' (shares its data)"]
+
+
+def test_colab_table_registry_reported_and_released(monkeypatch):
+    import types as _types
+
+    interactiveshell = pytest.importorskip("IPython.core.interactiveshell")
+    fake_colab = _types.ModuleType("google.colab._interactive_table_hint_button")
+    fake_colab._last_noninteractive_df = {}
+    monkeypatch.setitem(
+        sys.modules, "google.colab._interactive_table_hint_button", fake_colab
+    )
+
+    shell = interactiveshell.InteractiveShell.instance()
+    try:
+        shell.run_cell(
+            "import pandas as pd, numpy as np, weakref\n"
+            "from eda_toolkit import del_inactive_dataframes as dida\n"
+            "big = pd.DataFrame(np.random.rand(1000, 3))\n"
+            "arr = big._mgr.blocks[0].values\n"
+            "while arr.base is not None: arr = arr.base\n"
+            "ra = weakref.ref(arr); del arr",
+            store_history=True,
+        )
+        ns = shell.user_ns
+        # Colab stores a separate DataFrame object that shares big's data
+        fake_colab._last_noninteractive_df["df-1"] = ns["big"].copy(deep=False)
+
+        shell.run_cell(
+            "r1 = dida([], del_dataframes=True, verbose=False)", store_history=True
+        )
+        r1 = ns["r1"]
+        assert r1["freed"] == []
+        assert any("Colab" in why for why in r1["still_referenced"]["big"])
+        assert ns["ra"]() is not None
+
+        shell.run_cell(
+            "r2 = dida([], del_dataframes=True, include_ipython_cache=True, "
+            "verbose=False)",
+            store_history=True,
+        )
+        r2 = ns["r2"]
+        # big was deleted in the first call; the second still releases Colab's copy
+        assert r2["deleted"] == []
+        assert r2["colab_released"]["entries"] == 1
+        assert r2["colab_released"]["freed"] is True
+        assert fake_colab._last_noninteractive_df == {}
+        assert ns["ra"]() is None  # the data itself is gone now
+    finally:
+        interactiveshell.InteractiveShell.clear_instance()
+
+
+def test_colab_copy_kept_when_it_shares_data_with_kept_dataframe(monkeypatch):
+    import types as _types
+
+    interactiveshell = pytest.importorskip("IPython.core.interactiveshell")
+    fake_colab = _types.ModuleType("google.colab._interactive_table_hint_button")
+    fake_colab._last_noninteractive_df = {}
+    monkeypatch.setitem(
+        sys.modules, "google.colab._interactive_table_hint_button", fake_colab
+    )
+
+    shell = interactiveshell.InteractiveShell.instance()
+    try:
+        shell.run_cell(
+            "import pandas as pd, numpy as np\n"
+            "from eda_toolkit import del_inactive_dataframes as dida\n"
+            "keep = pd.DataFrame(np.random.rand(100, 2))",
+            store_history=True,
+        )
+        fake_colab._last_noninteractive_df["df-1"] = shell.user_ns["keep"].copy(
+            deep=False
+        )
+        shell.run_cell(
+            "r = dida('keep', del_dataframes=True, include_ipython_cache=True, "
+            "verbose=False)",
+            store_history=True,
+        )
+        assert shell.user_ns["r"]["colab_released"]["entries"] == 0
+        assert list(fake_colab._last_noninteractive_df) == ["df-1"]
+    finally:
+        interactiveshell.InteractiveShell.clear_instance()
+
+
 def test_invalid_sort_by_raises():
     with pytest.raises(ValueError, match="sort_by must be one of"):
         del_inactive_dataframes(dfs_to_keep=[], sort_by="age", namespace={})
