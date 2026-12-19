@@ -1970,11 +1970,15 @@ def test_colab_table_registry_reported_and_released(monkeypatch):
         # Colab stores a separate DataFrame object that shares big's data
         fake_colab._last_noninteractive_df["df-1"] = ns["big"].copy(deep=False)
 
+        # Also hold big in the output cache, as displaying it would
+        ns["_9"] = ns["big"]
+
         shell.run_cell(
             "r1 = dida([], del_dataframes=True, verbose=False)", store_history=True
         )
         r1 = ns["r1"]
         assert r1["freed"] == []
+        # Listed even though big itself is still alive through _9
         assert any("Colab" in why for why in r1["still_referenced"]["big"])
         assert ns["ra"]() is not None
 
@@ -1984,8 +1988,9 @@ def test_colab_table_registry_reported_and_released(monkeypatch):
             store_history=True,
         )
         r2 = ns["r2"]
-        # big was deleted in the first call; the second still releases Colab's copy
-        assert r2["deleted"] == []
+        # big was deleted in the first call; the second deletes the cache name
+        # and also releases Colab's copy, as in a real Colab session
+        assert r2["deleted"] == ["_9"]
         assert r2["colab_released"]["entries"] == 1
         assert r2["colab_released"]["freed"] is True
         assert fake_colab._last_noninteractive_df == {}

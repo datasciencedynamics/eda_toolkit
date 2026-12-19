@@ -2230,9 +2230,15 @@ def del_inactive_dataframes(
             last = getattr(shell, "last_execution_result", None)
             if last is not None and getattr(last, "result", None) is obj:
                 reasons.append("IPython previous cell result")
+        # Colab's entry is usually a separate DataFrame sharing obj's data
         registry = _colab_table_registry()
-        if registry is not None and any(v is obj for v in list(registry.values())):
-            reasons.append(_COLAB_TABLE_REASON)
+        if registry is not None:
+            obj_roots = {id(r) for r in _data_roots(obj)}
+            if any(
+                v is obj or _shares_data(v, obj_roots)
+                for v in list(registry.values())
+            ):
+                reasons.append(_COLAB_TABLE_REASON)
         if not reasons:
             reasons.append("another object (for example a list, dict, or attribute)")
         return reasons
@@ -2638,9 +2644,11 @@ def del_inactive_dataframes(
 
     def colab_line() -> str:
         state = "freed" if colab_released["freed"] else "its data is still held elsewhere"
+        # No size when its data belonged to a DataFrame deleted in this call:
+        # that size is already counted there
         size = (
             f", {colab_released['mb']:,.1f} MB"
-            if colab_released["mb"] is not None and colab_released["freed"]
+            if colab_released["mb"] and colab_released["freed"]
             else ""
         )
         return (
