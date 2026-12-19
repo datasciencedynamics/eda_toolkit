@@ -638,6 +638,174 @@ def test_contingency_table(sample_dataframe_contingency):
     assert "Percentage" in table.columns
 
 
+def test_contingency_table_missing_values_labeled():
+    df = pd.DataFrame({"a": ["x", None, "x", np.nan]})
+
+    table = contingency_table(df, "a")
+
+    assert table["a"].tolist() == ["x", "Missing", ""]
+    assert table["Total"].tolist() == [2, 2, 4]
+    custom = contingency_table(df, "a", missing_label="(none)")
+    assert "(none)" in custom["a"].tolist()
+
+
+def test_contingency_table_numeric_sorted_numerically():
+    df = pd.DataFrame({"n": [10, 2, 1, 10, 2]})
+
+    table = contingency_table(df, "n")
+
+    assert table["n"].tolist() == ["1", "2", "10", ""]
+
+
+def test_contingency_table_only_reads_requested_columns():
+    df = pd.DataFrame({"a": ["x", "y"], "bad": [object(), object()]})
+
+    table = contingency_table(df, "a")  # "bad" must not be converted or copied
+
+    assert table["Total"].tolist() == [1, 1, 2]
+
+
+def test_contingency_table_test_matches_scipy():
+    from scipy.stats import chi2_contingency
+
+    rng = np.random.default_rng(0)
+    df = pd.DataFrame(
+        {
+            "g": rng.choice(["a", "b", "c"], 600),
+            "h": rng.choice(["u", "v"], 600, p=[0.3, 0.7]),
+        }
+    )
+
+    table, result = contingency_table(df, ["g", "h"], test=True)
+
+    observed = pd.crosstab(df["g"], df["h"])
+    chi2, p, dof, expected = chi2_contingency(observed, correction=False)
+    n = observed.to_numpy().sum()
+    assert result["test"] == "chi-square"
+    assert result["statistic"] == pytest.approx(chi2)
+    assert result["p_value"] == pytest.approx(p)
+    assert result["dof"] == dof
+    assert result["cramers_v"] == pytest.approx(np.sqrt(chi2 / (n * 1)))
+    body = table.iloc[:-1].set_index(["g", "h"])
+    assert body.loc[("a", "u"), "Expected"] == pytest.approx(
+        expected[0, 0], abs=0.01
+    )
+    # Adjusted residuals for a two-column outcome are equal and opposite
+    assert body.loc[("a", "u"), "Adj. Residual"] == pytest.approx(
+        -body.loc[("a", "v"), "Adj. Residual"]
+    )
+
+
+def test_contingency_table_test_includes_unobserved_combinations():
+    df = pd.DataFrame({"g": ["a", "a", "b", "b"], "h": ["u", "v", "u", "u"]})
+
+    table, _ = contingency_table(df, ["g", "h"], test=True)
+
+    body = table.iloc[:-1].set_index(["g", "h"])
+    assert body.loc[("b", "v"), "Total"] == 0
+    assert len(body) == 4
+
+
+def test_contingency_table_fisher_for_small_2x2():
+    from scipy.stats import fisher_exact
+
+    df = pd.DataFrame(
+        {"a": ["x"] * 8 + ["y"] * 4, "b": ["p"] * 7 + ["q"] + ["q"] * 4}
+    )
+
+    _, result = contingency_table(df, ["a", "b"], test=True)
+
+    odds, p = fisher_exact(pd.crosstab(df["a"], df["b"]))
+    assert result["test"] == "Fisher's exact"
+    assert result["p_value"] == pytest.approx(p)
+    assert result["odds_ratio"] == pytest.approx(odds)
+
+
+def test_contingency_table_warns_on_sparse_table():
+    rng = np.random.default_rng(1)
+    df = pd.DataFrame(
+        {"g": rng.choice(list("abcdefgh"), 40), "h": rng.choice(list("uvwxyz"), 40)}
+    )
+
+    _, result = contingency_table(df, ["g", "h"], test=True)
+
+    assert result["warning"] is not None
+    assert "expected count below 5" in result["warning"]
+
+
+def test_contingency_table_sort_by_residual():
+    rng = np.random.default_rng(2)
+    df = pd.DataFrame(
+        {"g": rng.choice(["a", "b"], 400), "h": rng.choice(["u", "v"], 400)}
+    )
+
+    table, _ = contingency_table(df, ["g", "h"], test=True, sort_by=2)
+
+    magnitudes = table["Adj. Residual"].iloc[:-1].abs().tolist()
+    assert magnitudes == sorted(magnitudes, reverse=True)
+
+
+def test_contingency_table_prints_p_value_summary(capsys):
+    df = pd.DataFrame({"g": ["a"] * 60 + ["b"] * 60, "h": ["u"] * 50 + ["v"] * 70})
+
+    _, result = contingency_table(df, ["g", "h"], test=True)
+
+    out = capsys.readouterr().out
+    assert "Test of independence: g vs h" in out
+    assert "p-value: < 0.001" in out
+    assert "statistically significant at the 0.05 level" in out
+    assert f"Cramer's V: {result['cramers_v']:.3f}" in out
+    assert "Largest departure:" in out
+
+
+def test_contingency_table_verbose_false_prints_nothing(capsys):
+    df = pd.DataFrame({"g": ["a", "b"] * 20, "h": ["u", "v", "v", "u"] * 10})
+
+    contingency_table(df, ["g", "h"], test=True, verbose=False)
+
+    assert capsys.readouterr().out == ""
+
+
+def test_contingency_table_not_significant_message(capsys):
+    df = pd.DataFrame({"g": ["a", "b"] * 50, "h": ["u", "u", "v", "v"] * 25})
+
+    _, result = contingency_table(df, ["g", "h"], test=True)
+
+    assert result["p_value"] > 0.05
+    assert "not statistically significant" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "v, df_star, label",
+    [
+        (0.05, 1, "negligible"),
+        (0.179, 1, "small"),
+        (0.35, 1, "medium"),
+        (0.6, 1, "large"),
+        (0.073, 14, "small"),  # thresholds shrink for larger tables
+    ],
+)
+def test_cramers_v_strength_labels(v, df_star, label):
+    from eda_toolkit.data_manager import _cramers_v_strength
+
+    assert _cramers_v_strength(v, df_star) == label
+
+
+@pytest.mark.parametrize(
+    "kwargs, message",
+    [
+        ({"cols": "a", "test": True}, "exactly two columns"),
+        ({"cols": ["a", "b"], "sort_by": 2}, "requires `test=True`"),
+        ({"cols": "a", "sort_by": 3}, "must be 0, 1, or 2"),
+    ],
+)
+def test_contingency_table_argument_errors(kwargs, message):
+    df = pd.DataFrame({"a": ["x", "y"], "b": ["u", "v"]})
+
+    with pytest.raises(ValueError, match=message):
+        contingency_table(df, **kwargs)
+
+
 def test_summarize_all_combinations(sample_categorical_dataframe, tmp_path):
     try:
         data_path = str(tmp_path)
