@@ -105,10 +105,10 @@ If you use `eda_toolkit` in your research or projects, please consider citing it
   author       = {Shpaner, Leonid and
                   Gil, Oscar},
   title        = {EDA Toolkit},
-  month        = nov,
+  month        = dec,
   year         = 2026,
   publisher    = {Zenodo},
-  version      = {0.0.32},
+  version      = {0.0.33},
   doi          = {10.5281/zenodo.13162633},
   url          = {https://doi.org/10.5281/zenodo.13162633}
 }

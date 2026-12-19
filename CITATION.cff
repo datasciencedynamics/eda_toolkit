@@ -11,8 +11,8 @@ authors:
   - family-names: Gil
     given-names: Oscar
     orcid: "https://orcid.org/0009-0001-9438-7589"
-version: 0.0.32
-date-released: 2026-11-14
+version: 0.0.33
+date-released: 2026-12-19
 doi: 10.5281/zenodo.13162633
 license: MIT
 repository-code: "https://github.com/datasciencedynamics/eda_toolkit"
