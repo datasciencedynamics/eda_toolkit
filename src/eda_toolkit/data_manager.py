@@ -1535,6 +1535,7 @@ def _independence_test(counts: pd.DataFrame) -> Dict[str, Any]:
         "cells_expected_below_5": int((expected < 5).sum()),
         "min_expected": float(expected.min()),
         "warning": None,
+        "yates_correction": n_rows == 2 and n_cols == 2,
     }
 
     if n_rows < 2 or n_cols < 2:
@@ -1544,14 +1545,17 @@ def _independence_test(counts: pd.DataFrame) -> Dict[str, Any]:
         )
         return {"summary": result, "expected": expected, "residuals": None}
 
-    # Pearson chi-square without Yates' continuity correction
-    chi2, p, dof, _ = chi2_contingency(observed, correction=False)
+    # Pearson chi-square with scipy's default settings, as in generate_table1:
+    # Yates' continuity correction is applied when dof = 1 (a 2x2 table).
+    chi2, p, dof, _ = chi2_contingency(observed)
+    # Cramer's V is defined on the uncorrected statistic
+    chi2_raw = chi2_contingency(observed, correction=False)[0]
     result.update(
         test="chi-square",
         statistic=float(chi2),
         dof=int(dof),
         p_value=float(p),
-        cramers_v=float(np.sqrt(chi2 / (n * (min(n_rows, n_cols) - 1)))),
+        cramers_v=float(np.sqrt(chi2_raw / (n * (min(n_rows, n_cols) - 1)))),
     )
 
     # Adjusted standardized residuals: approximately standard normal under
@@ -1611,6 +1615,11 @@ def _print_independence_summary(
     title = f"Test of independence: {a} vs {b}"
     print(title)
     print("-" * len(title))
+    if summary.get("n_missing_dropped"):
+        print(
+            f"{summary['n_missing_dropped']:,} rows with a missing value were "
+            "left out (include_missing=True keeps them as a category)."
+        )
     if summary["test"] is None:
         print(summary["warning"])
         print()
@@ -1620,8 +1629,9 @@ def _print_independence_summary(
     significant = p < 0.05
     if summary["test"] == "chi-square":
         print(
-            f"Chi-square({summary['dof']}) = {summary['statistic']:,.2f}, "
-            f"n = {summary['n']:,}"
+            f"Chi-square({summary['dof']}) = {summary['statistic']:,.2f}"
+            + (" (Yates-corrected)" if summary.get("yates_correction") else "")
+            + f", n = {summary['n']:,}"
         )
     else:
         print(
@@ -1676,6 +1686,7 @@ def contingency_table(
     sort_by: int = 0,
     test: bool = False,
     missing_label: str = "Missing",
+    include_missing: bool = False,
     verbose: bool = True,
 ) -> Union[pd.DataFrame, Tuple[pd.DataFrame, Dict[str, Any]]]:
     """
@@ -1712,11 +1723,13 @@ def contingency_table(
           occur more (positive) or less (negative) often than independence
           predicts.
         Combinations that never occur are added with a Total of 0, because
-        they are part of the test. Missing values count as their own
-        category; drop them first (for example `df.dropna(subset=cols)`) to
-        test only the recorded values.
+        they are part of the test. Rows with a missing value in either
+        column are left out of the table and the test, unless
+        `include_missing=True`.
 
-        The chi-square statistic has no continuity correction. For a 2x2
+        The chi-square test uses scipy's defaults, the same as
+        `generate_table1`: Yates' continuity correction is applied to a 2x2
+        table, and Cramer's V is computed from the uncorrected statistic. For a 2x2
         table with an expected count below 5, the p-value comes from Fisher's
         exact test instead. With large samples almost any association is
         statistically significant, so read Cramer's V (0 = no association,
@@ -1724,6 +1737,14 @@ def contingency_table(
 
     missing_label : str, optional (default="Missing")
         Label shown for missing values in the grouping columns.
+
+    include_missing : bool, optional (default=False)
+        Only used with `test=True`. If False, rows with a missing value in
+        either column are dropped before the table is built and the test is
+        run, as `generate_table1` does; the number dropped is reported in the
+        results ("n_missing_dropped") and the printed summary. If True,
+        missing values are kept and tested as their own category, labeled
+        with `missing_label`.
 
     verbose : bool, optional (default=True)
         With `test=True`, print a plain-language summary of the test: the
@@ -1744,8 +1765,8 @@ def contingency_table(
         With `test=True`, also a dict with keys: "test" ("chi-square" or
         "Fisher's exact"), "statistic", "dof", "p_value", "cramers_v",
         "odds_ratio" (Fisher's exact only), "strength" (Cramer's V in words),
-        "n", "n_cells", "cells_expected_below_5", "min_expected", and
-        "warning" (None, or a
+        "n", "n_missing_dropped", "yates_correction", "n_cells",
+        "cells_expected_below_5", "min_expected", and "warning" (None, or a
         message when the expected counts are too small for the chi-square
         approximation).
 
@@ -1777,6 +1798,15 @@ def contingency_table(
             "compares one column with another."
         )
 
+    # For the test, drop rows with a missing value in either column unless
+    # they are to be tested as their own category (generate_table1 drops them)
+    n_missing_dropped = 0
+    if test and not include_missing:
+        complete = df[cols].notna().all(axis=1)
+        n_missing_dropped = int((~complete).sum())
+        if n_missing_dropped:
+            df = df.loc[complete, cols]
+
     # Work on the requested columns only (no copy of the whole DataFrame).
     # Missing values become a placeholder so they group as their own
     # category; only columns that have missing values are converted.
@@ -1803,6 +1833,7 @@ def contingency_table(
         counts = cont_df.set_index(cols)["Total"].unstack(fill_value=0)
         stats = _independence_test(counts)
         summary = stats["summary"]
+        summary["n_missing_dropped"] = n_missing_dropped
         # Long format with every combination, including those never observed
         index = pd.MultiIndex.from_product([counts.index, counts.columns], names=cols)
         residuals = stats["residuals"]

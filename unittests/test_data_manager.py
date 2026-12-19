@@ -806,6 +806,63 @@ def test_contingency_table_argument_errors(kwargs, message):
         contingency_table(df, **kwargs)
 
 
+def test_contingency_table_2x2_uses_yates_like_scipy_default():
+    from scipy.stats import chi2_contingency
+
+    df = pd.DataFrame(
+        {"a": ["x"] * 60 + ["y"] * 60, "b": ["u"] * 40 + ["v"] * 50 + ["u"] * 30}
+    )
+    _, res = contingency_table(df, ["a", "b"], test=True, verbose=False)
+    ct = pd.crosstab(df["a"], df["b"])
+    chi2, p, _, _ = chi2_contingency(ct)  # default: Yates for 2x2
+    raw = chi2_contingency(ct, correction=False)[0]
+
+    assert res["test"] == "chi-square"
+    assert res["yates_correction"] is True
+    assert res["statistic"] == pytest.approx(chi2)
+    assert res["p_value"] == pytest.approx(p)
+    assert res["cramers_v"] == pytest.approx(np.sqrt(raw / len(df)))
+
+
+def test_contingency_table_test_drops_missing_by_default(capsys):
+    df = pd.DataFrame(
+        {
+            "a": ["x", "y", None, "x", "y", "x"] * 20,
+            "b": ["u", "v", "u", None, "u", "v"] * 20,
+        }
+    )
+    table, res = contingency_table(df, ["a", "b"], test=True)
+
+    assert res["n_missing_dropped"] == 40
+    assert res["n"] == 80
+    assert "Missing" not in set(table["a"]) | set(table["b"])
+    assert "40 rows with a missing value were left out" in capsys.readouterr().out
+
+
+def test_contingency_table_include_missing_keeps_category():
+    df = pd.DataFrame(
+        {
+            "a": ["x", "y", None, "x", "y", "x"] * 20,
+            "b": ["u", "v", "u", "u", "u", "v"] * 20,
+        }
+    )
+    table, res = contingency_table(
+        df, ["a", "b"], test=True, include_missing=True, verbose=False
+    )
+
+    assert res["n_missing_dropped"] == 0
+    assert res["n"] == 120
+    assert "Missing" in set(table["a"])
+
+
+def test_contingency_table_without_test_still_shows_missing():
+    df = pd.DataFrame({"a": ["x", None, "y"], "b": ["u", "v", None]})
+    table = contingency_table(df, ["a", "b"])
+
+    assert "Missing" in set(table["a"])
+    assert table["Total"].iloc[-1] == 3
+
+
 def test_summarize_all_combinations(sample_categorical_dataframe, tmp_path):
     try:
         data_path = str(tmp_path)
