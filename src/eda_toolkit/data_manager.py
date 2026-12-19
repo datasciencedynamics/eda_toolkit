@@ -2015,6 +2015,7 @@ def del_inactive_dataframes(
     memory_mode: str = "dataframes",
     suggest_dtypes: bool = False,
     sort_by: str = "created",
+    guess_created: bool = True,
     verbose: bool = True,
 ) -> Dict[str, Any]:
     """
@@ -2119,6 +2120,16 @@ def del_inactive_dataframes(
         (by cell number, then time); DataFrames with no creation information go
         last. "size" lists the largest first and needs `track_memory=True`.
         The returned "active" list is always alphabetical.
+
+    guess_created : bool, default True
+        For DataFrames that `track_dataframes()` did not record (because it was
+        not called, or the DataFrame existed before it was), guess the creation
+        cell from the notebook's input history: the most recent cell with a line
+        that assigns the name (for example `df = ...`). Guesses are shown as
+        "cell N (guess)", with a note under the table. They can be wrong when
+        the DataFrame was created inside a function or loop, or under another
+        name. Set to False to show "unknown" instead of guessing. Has no effect
+        outside a notebook, where there is no input history.
 
     verbose : bool, default True
         If True, print results (Rich tables if available, otherwise plain text).
@@ -2303,7 +2314,11 @@ def del_inactive_dataframes(
                 "source": "tracked",
             }
         else:
-            cell = _cell_from_history(name, inputs) if inputs else None
+            cell = (
+                _cell_from_history(name, inputs)
+                if (inputs and guess_created)
+                else None
+            )
             created_info[name] = {
                 "created": None,
                 "cell": cell,
@@ -2311,6 +2326,14 @@ def del_inactive_dataframes(
             }
     entry = None
     show_created = any(i["source"] is not None for i in created_info.values())
+    guess_note = (
+        "Cells marked (guess) are the last notebook cell that assigned the "
+        "name, and can be wrong if the DataFrame was created inside a function "
+        "or loop or renamed. Call track_dataframes() at the top of the notebook "
+        "for exact times, or pass guess_created=False to skip guessing."
+        if any(i["source"] == "history" for i in created_info.values())
+        else None
+    )
 
     # Determine deletions (planned for a real run or a dry run)
     plan = del_dataframes or dry_run
@@ -2521,7 +2544,7 @@ def del_inactive_dataframes(
             cell = info.get("cell")
             return info["created"] + (f" (cell {cell})" if cell is not None else "")
         if info.get("source") == "history":
-            return f"cell {info['cell']}"
+            return f"cell {info['cell']} (guess)"
         return "unknown"
 
     def ordered_active() -> List[str]:
@@ -2722,6 +2745,11 @@ def del_inactive_dataframes(
                     created=show_created,
                 )
             )
+            if guess_note:
+                console.print(
+                    guess_note, style="dim", soft_wrap=True, markup=False,
+                    highlight=False,
+                )
             if plan:
                 console.rule("[bold yellow]Planned Deletions[/bold yellow]")
                 if to_delete:
@@ -2791,6 +2819,8 @@ def del_inactive_dataframes(
                 sizes=track_memory,
                 created=show_created,
             )
+            if guess_note:
+                print(guess_note)
             if plan:
                 plain_rule("Planned Deletions")
                 plain_list("DataFrames Marked for Deletion:", to_delete)

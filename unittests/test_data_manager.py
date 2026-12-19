@@ -2145,6 +2145,38 @@ def test_track_dataframes_records_cells_and_history_fallback():
         interactiveshell.InteractiveShell.clear_instance()
 
 
+def test_history_guess_is_labeled_and_can_be_turned_off(capsys):
+    interactiveshell = pytest.importorskip("IPython.core.interactiveshell")
+
+    shell = interactiveshell.InteractiveShell.instance()
+    try:
+        shell.run_cell(
+            "import pandas as pd\n"
+            "from eda_toolkit import del_inactive_dataframes\n"
+            "guessed = pd.DataFrame({'a': [1]})",
+            store_history=True,
+        )
+        capsys.readouterr()
+        shell.run_cell(
+            "r1 = del_inactive_dataframes([], verbose=True)", store_history=True
+        )
+        out = capsys.readouterr().out
+        assert "cell 1 (guess)" in out
+        assert "guess_created=False" in out
+        assert shell.user_ns["r1"]["created"]["guessed"]["source"] == "history"
+
+        shell.run_cell(
+            "r2 = del_inactive_dataframes([], guess_created=False, verbose=True)",
+            store_history=True,
+        )
+        out = capsys.readouterr().out
+        assert "(guess)" not in out
+        info = shell.user_ns["r2"]["created"]["guessed"]
+        assert info["source"] is None and info["cell"] is None
+    finally:
+        interactiveshell.InteractiveShell.clear_instance()
+
+
 # ------------------------------------------------------------------
 # Detect Outliers
 # ------------------------------------------------------------------
