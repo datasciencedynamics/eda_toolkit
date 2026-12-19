@@ -1794,6 +1794,257 @@ def test_ipython_cache_name_predicate_covered():
     assert result["active"] == ["df"]
 
 
+def test_default_namespace_is_callers_globals():
+    # Code run with exec(..., g) has g as its globals, like a notebook or script
+    g = {
+        "dida": del_inactive_dataframes,
+        "keep": pd.DataFrame({"a": [1]}),
+        "tmp": pd.DataFrame({"b": [2]}),
+    }
+    exec("r = dida('keep', del_dataframes=True, verbose=False)", g)
+
+    assert g["r"]["deleted"] == ["tmp"]
+    assert "tmp" not in g
+    assert "keep" in g
+
+
+def test_single_underscore_names_are_cache_names():
+    ns = {
+        "_": pd.DataFrame({"a": [1]}),
+        "__": pd.DataFrame({"a": [1]}),
+        "___": pd.DataFrame({"a": [1]}),
+        "df": pd.DataFrame({"b": [2]}),
+    }
+
+    result = del_inactive_dataframes(
+        dfs_to_keep=[], del_dataframes=False, namespace=ns, verbose=False
+    )
+
+    assert result["active"] == ["df"]
+
+
+def test_dry_run_alone_shows_plan():
+    ns = {"keep": pd.DataFrame({"a": [1]}), "tmp": pd.DataFrame({"b": [2]})}
+
+    result = del_inactive_dataframes(
+        dfs_to_keep="keep", dry_run=True, namespace=ns, verbose=False
+    )
+
+    assert result["to_delete"] == ["tmp"]
+    assert result["deleted"] == []
+    assert "tmp" in ns
+
+
+def test_freed_when_last_reference_deleted():
+    ns = {"keep": pd.DataFrame({"a": [1]}), "tmp": pd.DataFrame({"b": [2]})}
+
+    result = del_inactive_dataframes(
+        dfs_to_keep="keep", del_dataframes=True, namespace=ns, verbose=False
+    )
+
+    assert result["freed"] == ["tmp"]
+    assert result["still_referenced"] == {}
+
+
+def test_alias_reported_as_still_referenced():
+    a = pd.DataFrame({"x": range(1000)})
+    ns = {"a": a, "b": a}
+    del a
+
+    result = del_inactive_dataframes(
+        dfs_to_keep="a",
+        del_dataframes=True,
+        namespace=ns,
+        track_memory=True,
+        verbose=False,
+    )
+
+    assert result["deleted"] == ["b"]
+    assert result["freed"] == []
+    assert result["still_referenced"] == {"b": ["variable 'a'"]}
+    assert result["memory"]["freed_mb"] == 0.0
+
+
+def test_container_reference_reported_as_still_referenced():
+    holder = [pd.DataFrame({"x": range(1000)})]
+    ns = {"c": holder[0]}
+
+    result = del_inactive_dataframes(
+        dfs_to_keep=[], del_dataframes=True, namespace=ns, verbose=False
+    )
+
+    assert result["freed"] == []
+    assert "another object" in result["still_referenced"]["c"][0]
+    assert len(holder) == 1
+
+
+def test_shared_object_counted_once_in_memory():
+    a = pd.DataFrame({"x": np.arange(100_000)})
+    ns = {"a": a, "b": a}
+    one_copy_mb = a.memory_usage(deep=True).sum() / (1024**2)
+
+    result = del_inactive_dataframes(
+        dfs_to_keep=["a", "b"],
+        namespace=ns,
+        track_memory=True,
+        verbose=False,
+    )
+
+    assert result["memory"]["dataframes_mb"]["before"] == pytest.approx(one_copy_mb)
+    assert result["sizes_mb"]["a"] == pytest.approx(one_copy_mb)
+    assert result["sizes_mb"]["b"] == pytest.approx(one_copy_mb)
+
+
+def test_ipython_output_cache_released():
+    interactiveshell = pytest.importorskip("IPython.core.interactiveshell")
+    shell = interactiveshell.InteractiveShell.instance()
+    try:
+        shell.run_cell(
+            "import pandas as pd, weakref\n"
+            "from eda_toolkit import del_inactive_dataframes as dida\n"
+            "big = pd.DataFrame({'x': range(100_000)})\n"
+            "keep = pd.DataFrame({'a': [1]})",
+            store_history=True,
+        )
+        shell.run_cell("big", store_history=True)  # displayed, so cached
+        shell.run_cell(
+            "rb = weakref.ref(big)\n"
+            "r1 = dida('keep', del_dataframes=True, verbose=False)",
+            store_history=True,
+        )
+        ns = shell.user_ns
+        r1 = ns["r1"]
+        assert r1["deleted"] == ["big"]
+        assert r1["freed"] == []
+        assert any("Out[" in why for why in r1["still_referenced"]["big"])
+
+        shell.run_cell(
+            "r2 = dida('keep', del_dataframes=True, "
+            "include_ipython_cache=True, verbose=False)",
+            store_history=True,
+        )
+        r2 = ns["r2"]
+        assert r2["still_referenced"] == {}
+        assert ns["rb"]() is None
+        assert "keep" in ns
+    finally:
+        interactiveshell.InteractiveShell.clear_instance()
+
+
+def test_invalid_sort_by_raises():
+    with pytest.raises(ValueError, match="sort_by must be one of"):
+        del_inactive_dataframes(dfs_to_keep=[], sort_by="age", namespace={})
+
+
+def test_dtype_savings_estimates_match_conversion():
+    n = 10_000
+    df = pd.DataFrame(
+        {
+            "city": np.random.choice(["LA", "SF", None], n),  # low cardinality
+            "id_text": [f"id{i}" for i in range(n)],  # all unique: no suggestion
+            "age": np.random.randint(17, 91, n),  # int64 -> int8
+            "neg": np.random.randint(-1000, 1000, n),  # int64 -> int16
+            "whole": np.arange(n, dtype=float),  # float64 -> int16
+            "ratio": np.random.rand(n),  # float64 -> float32 (lossy)
+        }
+    )
+    ns = {"df": df}
+
+    result = del_inactive_dataframes(
+        dfs_to_keep=[], namespace=ns, suggest_dtypes=True, verbose=False
+    )
+
+    rows = {r["column"]: r for r in result["dtype_savings"]}
+    assert "id_text" not in rows
+    assert rows["city"]["to"] == "category"
+    assert rows["age"]["to"] == "int8"
+    assert rows["neg"]["to"] == "int16"
+    assert rows["whole"]["to"] == "int16"
+    assert rows["ratio"]["to"] == "float32" and rows["ratio"]["lossy"]
+
+    mapping = result["dtype_suggestions"]["df"]
+    assert "ratio" not in mapping  # lossy suggestions are not in the mapping
+    converted = df.copy()
+    for col, dtype in mapping.items():
+        converted[col] = converted[col].astype(dtype)
+        assert converted[col].astype(object).equals(df[col].astype(object))
+        actual_mb = converted[col].memory_usage(deep=True, index=False) / 2**20
+        assert rows[col]["estimated_mb"] == pytest.approx(actual_mb, rel=0.05)
+
+
+def test_dtype_suggestions_never_unsigned():
+    ns = {"df": pd.DataFrame({"count": np.arange(200, dtype="int64")})}
+
+    result = del_inactive_dataframes(
+        dfs_to_keep=[], namespace=ns, suggest_dtypes=True, verbose=False
+    )
+
+    assert result["dtype_suggestions"]["df"]["count"] == "int16"
+
+
+def test_dtype_suggestions_only_for_kept_dataframes():
+    ns = {
+        "keep": pd.DataFrame({"age": np.arange(100)}),
+        "tmp": pd.DataFrame({"age": np.arange(100)}),
+    }
+
+    result = del_inactive_dataframes(
+        dfs_to_keep="keep",
+        del_dataframes=True,
+        namespace=ns,
+        suggest_dtypes=True,
+        verbose=False,
+    )
+
+    assert set(result["dtype_suggestions"]) == {"keep"}
+
+
+def test_created_unknown_outside_ipython():
+    ns = {"df": pd.DataFrame({"a": [1]})}
+
+    result = del_inactive_dataframes(dfs_to_keep=[], namespace=ns, verbose=False)
+
+    assert result["created"]["df"] == {"created": None, "cell": None, "source": None}
+
+
+def test_track_dataframes_warns_outside_ipython(monkeypatch):
+    import eda_toolkit.data_manager as dm
+
+    monkeypatch.setattr(dm, "_get_active_ipython", lambda: None)
+    with pytest.warns(UserWarning, match="needs IPython"):
+        assert dm.track_dataframes() is False
+
+
+def test_track_dataframes_records_cells_and_history_fallback():
+    interactiveshell = pytest.importorskip("IPython.core.interactiveshell")
+    from eda_toolkit import track_dataframes
+
+    shell = interactiveshell.InteractiveShell.instance()
+    try:
+        shell.run_cell(
+            "import pandas as pd\n"
+            "from eda_toolkit import del_inactive_dataframes, track_dataframes\n"
+            "early = pd.DataFrame({'a': [1]})",
+            store_history=True,
+        )  # cell 1, before tracking
+        shell.run_cell("track_dataframes()", store_history=True)  # cell 2
+        shell.run_cell("later = pd.DataFrame({'b': [2]})", store_history=True)
+        shell.run_cell(
+            "r = del_inactive_dataframes([], verbose=False)", store_history=True
+        )
+        created = shell.user_ns["r"]["created"]
+
+        assert created["early"]["source"] == "history"
+        assert created["early"]["cell"] == 1
+        assert created["early"]["created"] is None
+        assert created["later"]["source"] == "tracked"
+        assert created["later"]["cell"] == 3
+        assert created["later"]["created"] is not None
+    finally:
+        track_dataframes(enable=False)
+        interactiveshell.InteractiveShell.clear_instance()
+
+
 # ------------------------------------------------------------------
 # Detect Outliers
 # ------------------------------------------------------------------

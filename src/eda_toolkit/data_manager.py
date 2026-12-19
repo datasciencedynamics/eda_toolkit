@@ -1,6 +1,9 @@
 import os
 import gc
 import sys
+import inspect
+import re
+import weakref
 from numpy.testing import verbose
 import pandas as pd
 import numpy as np
@@ -1721,6 +1724,233 @@ except Exception:  # pragma: no cover
     Table = None
 
 
+def _get_active_ipython():
+    """Return the running IPython shell, or None outside IPython/Jupyter."""
+    try:
+        from IPython import get_ipython  # type: ignore[import-not-found]
+    except Exception:
+        return None
+    try:
+        return get_ipython()
+    except Exception:  # pragma: no cover
+        return None
+
+
+def _is_ipython_cache_name(name: str) -> bool:
+    """`_`, `__`, `___`, and `_<number>` are IPython output-cache names."""
+    return name in {"_", "__", "___"} or (name.startswith("_") and name[1:].isdigit())
+
+
+def _df_mem_mb(obj: Any) -> Optional[float]:
+    try:
+        return int(obj.memory_usage(deep=True).sum()) / (1024**2)
+    except Exception:
+        return None
+
+
+# ---------------------------------------------
+# DataFrame creation tracking (IPython/Jupyter)
+# ---------------------------------------------
+# id(DataFrame) -> {"created": datetime or None, "cell": int or None, "ref": weakref}
+_DF_CREATED: Dict[int, Dict[str, Any]] = {}
+_TRACK_STATE: Dict[str, Any] = {"shell": None, "callback": None}
+
+
+def _forget_when_freed(key: int):
+    def _drop(ref):
+        entry = _DF_CREATED.get(key)
+        if entry is not None and entry["ref"] is ref:
+            _DF_CREATED.pop(key, None)
+
+    return _drop
+
+
+def _stamp_dataframes(
+    ns: Dict[str, Any], cell: Optional[int], created: Optional[datetime]
+) -> None:
+    """Record DataFrames in `ns` that have not been seen before."""
+    for name, obj in list(ns.items()):
+        if not isinstance(obj, pd.DataFrame) or _is_ipython_cache_name(name):
+            continue
+        key = id(obj)
+        entry = _DF_CREATED.get(key)
+        if entry is not None and entry["ref"]() is obj:
+            continue
+        try:
+            ref = weakref.ref(obj, _forget_when_freed(key))
+        except TypeError:  # pragma: no cover
+            continue
+        _DF_CREATED[key] = {"created": created, "cell": cell, "ref": ref}
+
+
+def track_dataframes(enable: bool = True) -> bool:
+    """
+    Record when each DataFrame is created in a notebook session.
+
+    Call once near the top of a notebook (Jupyter, JupyterLab, VS Code, or
+    Google Colab). After every cell, any new DataFrame is stamped with the
+    time and the cell number that created it. `del_inactive_dataframes` then
+    shows a "Created" column, so you can see which DataFrames are oldest and
+    may have already served their purpose.
+
+    DataFrames that already exist when tracking starts are not stamped with a
+    time; `del_inactive_dataframes` falls back to the cell that last assigned
+    them, found in the notebook's input history.
+
+    Parameters
+    ----------
+    enable : bool, default True
+        True to start tracking, False to stop.
+
+    Returns
+    -------
+    bool
+        True if tracking is active, False otherwise. Tracking needs IPython;
+        in a plain Python script it is not available and a warning is issued.
+    """
+    old_shell, old_cb = _TRACK_STATE["shell"], _TRACK_STATE["callback"]
+    if old_shell is not None and old_cb is not None:
+        try:
+            old_shell.events.unregister("post_run_cell", old_cb)
+        except ValueError:  # pragma: no cover
+            pass
+    _TRACK_STATE.update(shell=None, callback=None)
+
+    if not enable:
+        return False
+
+    shell = _get_active_ipython()
+    if shell is None:
+        warnings.warn(
+            "track_dataframes() needs IPython or Jupyter (including Google "
+            "Colab). Creation times are not available in plain Python scripts.",
+            stacklevel=2,
+        )
+        return False
+
+    # Existing DataFrames: mark as seen, without a creation time
+    _stamp_dataframes(shell.user_ns, cell=None, created=None)
+
+    def _on_post_run_cell(result=None):
+        _stamp_dataframes(
+            shell.user_ns,
+            cell=getattr(result, "execution_count", None),
+            created=datetime.now(),
+        )
+
+    shell.events.register("post_run_cell", _on_post_run_cell)
+    _TRACK_STATE.update(shell=shell, callback=_on_post_run_cell)
+    return True
+
+
+def _cell_from_history(name: str, inputs: List[str]) -> Optional[int]:
+    """Number of the most recent input cell that assigns `name`, if any."""
+    pattern = re.compile(
+        r"(?m)^[ \t]*(?:[A-Za-z_]\w*[ \t]*,[ \t]*)*"
+        + re.escape(name)
+        + r"[ \t]*(?:,[ \t]*[A-Za-z_]\w*[ \t]*)*=(?!=)"
+    )
+    for i in range(len(inputs) - 1, 0, -1):
+        if isinstance(inputs[i], str) and pattern.search(inputs[i]):
+            return i
+    return None
+
+
+# ---------------------------------------------
+# Column type savings estimate
+# ---------------------------------------------
+def _int_dtype_for(mn: Any, mx: Any) -> Optional[str]:
+    """
+    Smallest signed integer dtype that holds [mn, mx]. Unsigned types are not
+    suggested: subtraction in them wraps around silently (5 - 10 -> 251).
+    """
+    for name in ("int8", "int16", "int32"):
+        info = np.iinfo(name)
+        if info.min <= mn and mx <= info.max:
+            return name
+    return None
+
+
+def _all_whole_numbers(values: np.ndarray, chunk: int = 1_000_000) -> bool:
+    """True if every value is a whole number, checked in chunks so the
+    temporary arrays stay small even for very large columns."""
+    for start in range(0, len(values), chunk):
+        part = values[start : start + chunk]
+        if not np.all(np.mod(part, 1) == 0):
+            return False
+    return True
+
+
+def _estimate_dtype_savings(df: pd.DataFrame) -> List[Dict[str, Any]]:
+    """
+    Estimate per-column memory savings from cheaper dtypes, without converting
+    anything (a trial conversion would itself need extra memory).
+
+    - Text/object columns with at most 50% unique values -> "category"
+    - Integers -> the smallest integer type that holds their range
+    - Floats that hold only whole numbers and no missing values -> integer
+    - Other float64 -> float32, flagged as lossy (about 7 significant digits)
+    """
+    rows: List[Dict[str, Any]] = []
+    n = len(df)
+    if n == 0:
+        return rows
+    try:
+        usage = df.memory_usage(deep=True, index=False)
+    except Exception:
+        return rows
+
+    for pos, col in enumerate(df.columns):
+        s = df.iloc[:, pos]
+        dt = s.dtype
+        current = int(usage.iloc[pos])
+        to, est, lossy = None, None, False
+        try:
+            if isinstance(dt, pd.CategoricalDtype):
+                continue
+            if dt == object or pd.api.types.is_string_dtype(dt):
+                n_unique = s.nunique(dropna=True)
+                if n_unique == 0 or n_unique / n > 0.5:
+                    continue
+                uniques = pd.Series(s.dropna().unique())
+                code_size = 1 if n_unique < 128 else 2 if n_unique < 32768 else 4
+                est = int(uniques.memory_usage(deep=True, index=False)) + n * code_size
+                to = "category"
+            elif pd.api.types.is_bool_dtype(dt):
+                continue
+            elif dt.kind in "iu" and dt.itemsize > 1:
+                to = _int_dtype_for(s.min(), s.max())
+                if to is None or np.dtype(to).itemsize >= dt.itemsize:
+                    continue
+                est = n * np.dtype(to).itemsize
+            elif dt.kind == "f" and dt.itemsize == 8:
+                values = s.to_numpy()
+                if not s.isna().any() and _all_whole_numbers(values):
+                    to = _int_dtype_for(values.min(), values.max())
+                if to is None:
+                    to, lossy = "float32", True
+                est = n * np.dtype(to).itemsize
+            else:
+                continue
+        except Exception:
+            continue
+        saves = current - est
+        if saves <= 0:
+            continue
+        rows.append(
+            {
+                "column": col,
+                "from": str(dt),
+                "to": to,
+                "current_mb": current / (1024**2),
+                "estimated_mb": est / (1024**2),
+                "saves_mb": saves / (1024**2),
+                "lossy": lossy,
+            }
+        )
+    return rows
+
+
 def del_inactive_dataframes(
     dfs_to_keep: Union[str, Iterable[str]],
     del_dataframes: bool = False,
@@ -1730,25 +1960,36 @@ def del_inactive_dataframes(
     run_gc: bool = True,
     track_memory: bool = False,
     memory_mode: str = "dataframes",
+    suggest_dtypes: bool = False,
+    sort_by: str = "created",
     verbose: bool = True,
 ) -> Dict[str, Any]:
     """
     Delete inactive pandas DataFrames from a namespace to help reduce memory usage,
     while keeping only the DataFrames named in `dfs_to_keep`.
 
-    This utility is notebook friendly and cloud friendly:
-    - It can optionally include IPython/Jupyter output-cache variables like `_14`, `_15`.
-      These can hold references to large DataFrames and keep memory from being reclaimed.
-    - It uses Rich for pretty tables when available (Python 3.8+ and rich installed).
-      Otherwise it falls back to plain-text output (works on Python 3.7+).
-    - It can optionally report memory usage before and after. Process memory reporting uses
-      `psutil` if installed. DataFrame memory reporting uses pandas `memory_usage(deep=True)`.
+    Works the same way in plain Python scripts, the IPython terminal, and notebook
+    kernels (Jupyter, JupyterLab, VS Code, Google Colab):
+
+    - With `namespace=None`, it inspects the namespace of the code that called it
+      (your notebook or script), so `namespace=globals()` is optional.
+    - In notebooks, it can also clear IPython's output cache (`Out`, `_14`, `_`,
+      `__`, `___`), which keeps displayed DataFrames alive after their variables
+      are deleted.
+    - After deleting, it checks whether each DataFrame was actually freed and, if
+      not, reports what still references it.
+    - In notebooks, it shows when each DataFrame was created (with
+      `track_dataframes()`) or the cell that last assigned it, so older
+      DataFrames that have served their purpose are easy to spot.
+    - It can estimate how much memory cheaper column types would save in the
+      DataFrames you keep (`suggest_dtypes=True`).
+    - It uses Rich for tables when available and falls back to plain text.
 
     Parameters
     ----------
     dfs_to_keep : str or Iterable[str]
-        Name or names of DataFrame variables to keep. Anything not in this list may be deleted
-        if `del_dataframes=True`.
+        Name or names of DataFrame variables to keep. Anything not in this list may
+        be deleted if `del_dataframes=True`.
 
     del_dataframes : bool, default False
         If True, delete DataFrames not listed in `dfs_to_keep`.
@@ -1756,46 +1997,73 @@ def del_inactive_dataframes(
 
     namespace : dict or None, default None
         The namespace dictionary to inspect and optionally modify.
-        - If None, uses globals() of the module where this function is executed.
-        - In notebooks or scripts, passing `namespace=globals()` is often what you want.
-        - In other contexts, you can pass `locals()` or a custom dict.
+        - If None, uses the globals of the calling code (the notebook or script
+          that called this function).
+        - Pass a custom dict when you manage DataFrames in a container (for
+          example, `frames`).
 
         Mental model:
-        - A namespace is simply a dictionary mapping variable names (strings) to objects.
-          This function searches that dictionary for values that are pandas DataFrames and,
-          if requested, deletes them by removing their names from the dictionary.
+        - A namespace is simply a dictionary mapping variable names (strings) to
+          objects. This function searches that dictionary for pandas DataFrames
+          and, if requested, deletes them by removing their names.
 
-        When to use which:
-        - Use `globals()` when DataFrames are defined at the notebook or script top level.
-        - Use `locals()` when DataFrames are defined inside a function and you want to inspect them there.
-        - Use a custom dict when you explicitly manage DataFrames in a container (for example, `frames`).
-
-        Important note about `locals()`:
-        - Modifying `locals()` inside a function is not guaranteed to affect actual local variables.
-          For reliable memory cleanup inside functions, prefer storing DataFrames in a dict and
-          passing that dict as `namespace`.
+        Important note about functions:
+        - Variables local to a function cannot be deleted this way, and modifying
+          `locals()` is not guaranteed to have any effect. Inside functions, store
+          DataFrames in a dict and pass that dict as `namespace`.
 
     include_ipython_cache : bool, default False
-        If True, include IPython output-cache names of the form `_<number>` (example: `_14`)
-        when searching for and deleting DataFrames.
-        If False, these names are ignored.
+        If True, treat IPython output-cache references to DataFrames (`_`, `__`,
+        `___`, `_<number>`, and the matching `Out` entries) as deletable, so the
+        memory they hold can be released. Only applies to the notebook's own
+        namespace; has no effect in plain Python.
+        If False, these names are ignored. A DataFrame that stays alive only
+        because the cache holds it is reported under "still referenced".
 
     dry_run : bool, default False
-        If True, compute and display what would be deleted, but do not actually delete anything.
+        If True, compute and display what would be deleted, but do not delete
+        anything. Works with or without `del_dataframes=True`.
 
     run_gc : bool, default True
         If True and deletions occur, call `gc.collect()` afterward.
 
     track_memory : bool, default False
-        If True, capture and report memory usage before and after.
+        If True, report each DataFrame's size and memory before and after.
+        Sizes use pandas `memory_usage(deep=True)`, which can be slow for very
+        large text columns. Each object is counted once, even if several names
+        refer to it.
 
     memory_mode : {"dataframes", "all"}, default "dataframes"
         Controls which memory metrics are reported:
-        - "dataframes": report only total DataFrame memory using pandas `memory_usage(deep=True)`.
-        - "all": also report process RSS if `psutil` is installed.
+        - "dataframes": DataFrame memory only.
+        - "all": also process RSS and the system's available RAM (requires
+          `psutil`). Available RAM is the headroom left before a session runs out
+          of memory. RSS may not decrease immediately, because the operating
+          system does not always reclaim freed memory right away.
 
-        Notes:
-        - Process RSS is an advisory metric and may not decrease immediately.
+    suggest_dtypes : bool, default False
+        If True, estimate the memory saved by cheaper column types in the
+        DataFrames that remain (or all active DataFrames when nothing is
+        deleted). Nothing is converted. Suggestions:
+        - text columns with at most 50% unique values -> "category"
+        - integers -> the smallest signed integer type that holds their range
+        - whole-number floats with no missing values -> integer
+        - other float64 -> float32, marked lossy (about 7 significant digits)
+        Smaller integer types store the same values, but arithmetic whose
+        result exceeds the type's range overflows silently (for example,
+        int8 holds up to 127, so 90 * 2 in int8 is -76).
+        Lossless suggestions are returned per DataFrame as a mapping you can
+        apply one column at a time, which keeps the extra memory needed during
+        conversion to a single column:
+
+            for col, dtype in summary["dtype_suggestions"]["df"].items():
+                df[col] = df[col].astype(dtype)
+
+    sort_by : {"created", "size", "name"}, default "created"
+        Order of the active DataFrames table. "created" lists the oldest first
+        (by cell number, then time); DataFrames with no creation information go
+        last. "size" lists the largest first and needs `track_memory=True`.
+        The returned "active" list is always alphabetical.
 
     verbose : bool, default True
         If True, print results (Rich tables if available, otherwise plain text).
@@ -1808,16 +2076,37 @@ def del_inactive_dataframes(
         - "active": sorted list of DataFrame names found before deletion
         - "to_delete": sorted list of DataFrame names marked for deletion
         - "deleted": sorted list of DataFrame names actually deleted
+        - "freed": sorted list of deleted names whose DataFrame was released
+        - "still_referenced": {deleted name: [what still references it]} for
+          DataFrames that are still in memory after deletion
         - "remaining": sorted list of DataFrame names remaining after deletion
+        - "sizes_mb": {name: MB} for active DataFrames when track_memory=True
+        - "created": {name: {"created": ISO timestamp or None, "cell": int or
+          None, "source": "tracked", "history", or None}} for active DataFrames
+        - "dtype_savings": list of per-column estimates when suggest_dtypes=True
+          (dataframe, column, from, to, current_mb, estimated_mb, saves_mb, lossy)
+        - "dtype_suggestions": {dataframe name: {column: dtype}} with the
+          lossless suggestions only
         - "used_rich": bool indicating whether Rich output was used
-        - "memory": dict with dataframe memory (and optional RSS) when track_memory=True
+        - "memory": dict with DataFrame memory (and optional RSS and available
+          RAM) when track_memory=True
     """
-
-    ns = globals() if namespace is None else namespace
-    used_rich = Console is not None and Table is not None
 
     if memory_mode not in {"dataframes", "all"}:
         raise ValueError("memory_mode must be one of: 'dataframes', 'all'")
+    if sort_by not in {"created", "size", "name"}:
+        raise ValueError("sort_by must be one of: 'created', 'size', 'name'")
+
+    # Resolve the namespace: the caller's globals unless one was passed.
+    if namespace is None:
+        frame = inspect.currentframe()
+        caller = frame.f_back if frame is not None else None
+        ns = caller.f_globals if caller is not None else globals()
+        del frame, caller
+    else:
+        ns = namespace
+
+    used_rich = Console is not None and Table is not None
 
     # Normalize keep list
     if isinstance(dfs_to_keep, str):
@@ -1825,131 +2114,222 @@ def del_inactive_dataframes(
     else:
         keep = set(dfs_to_keep or [])
 
-    def is_ipython_cache_name(name: str) -> bool:
-        return name.startswith("_") and name[1:].isdigit()
+    # IPython output cache, only when ns is the running shell's own namespace
+    shell = _get_active_ipython()
+    in_shell_ns = shell is not None and getattr(shell, "user_ns", None) is ns
+    out_cache = ns.get("_oh") if in_shell_ns else None
+    if not isinstance(out_cache, dict):
+        out_cache = None
+    displayhook = getattr(shell, "displayhook", None) if in_shell_ns else None
+
+    def counted(name: str) -> bool:
+        return include_ipython_cache or not _is_ipython_cache_name(name)
+
+    def df_names(namespace_dict: Dict[str, Any]) -> List[str]:
+        return sorted(
+            name
+            for name, obj in list(namespace_dict.items())
+            if isinstance(obj, pd.DataFrame) and counted(name)
+        )
+
+    def total_df_mb(namespace_dict: Dict[str, Any]) -> float:
+        seen = {}
+        for name in df_names(namespace_dict):
+            obj = namespace_dict[name]
+            if id(obj) not in seen:
+                seen[id(obj)] = _df_mem_mb(obj) or 0.0
+        return float(sum(seen.values()))
 
     def get_process_mem_mb() -> Optional[float]:
         if psutil is None:
             return None
         try:
-            proc = psutil.Process(os.getpid())
-            return proc.memory_info().rss / (1024**2)
+            return psutil.Process(os.getpid()).memory_info().rss / (1024**2)
         except Exception:
             return None
 
-    def get_total_df_mem_mb(namespace_dict: Dict[str, Any]) -> float:
-        total_bytes = 0
-        for name, obj in namespace_dict.items():
-            if isinstance(obj, pd.DataFrame):
-                if (not include_ipython_cache) and is_ipython_cache_name(name):
-                    continue
-                try:
-                    total_bytes += int(obj.memory_usage(deep=True).sum())
-                except Exception:
-                    pass
-        return total_bytes / (1024**2)
+    def get_available_mb() -> Optional[float]:
+        if psutil is None:
+            return None
+        try:
+            return psutil.virtual_memory().available / (1024**2)
+        except Exception:
+            return None
 
-    # Output helpers
-    def plain_rule(title: str) -> None:
-        print("\n" + "=" * len(title))
-        print(title)
-        print("=" * len(title))
-
-    def plain_list(title: str, names: Iterable[str]) -> None:
-        print(title)
-        names = list(names)
-        if not names:
-            print("  (none)")
-            return
-        for n in names:
-            print(f"  - {n}")
-
-    def make_rich_table(title: str, names: Iterable[str], color: str):
-        table = Table(title=title)
-        table.add_column("DataFrame Name", justify="left", style=color, no_wrap=True)
-        for n in names:
-            table.add_row(n)
-        return table
-
-    def make_rich_memory_table(mem: Dict[str, Any]):
-        table = Table(title="Memory Usage (MB)")
-        table.add_column("Metric", no_wrap=True)
-        table.add_column("Before", justify="right")
-        table.add_column("After", justify="right")
-        table.add_column("Delta", justify="right")
-
-        rows = [("DataFrames total", mem["dataframes_mb"])]
-
-        if mem.get("mode") == "all" and "process_mb" in mem:
-            rows.insert(0, ("Process RSS", mem["process_mb"]))
-
-        for label, payload in rows:
-            b, a, d = payload["before"], payload["after"], payload["delta"]
-            if b is None or a is None or d is None:
-                table.add_row(label, "n/a", "n/a", "n/a")
-            else:
-                table.add_row(label, f"{b:.1f}", f"{a:.1f}", f"{d:+.1f}")
-
-        return table
-
-    def plain_memory_block(mem: Dict[str, Any]) -> None:
-        plain_rule("Memory Usage (MB)")
-
-        rows = [("DataFrames total", mem["dataframes_mb"])]
-
-        if mem.get("mode") == "all" and "process_mb" in mem:
-            rows.insert(0, ("Process RSS", mem["process_mb"]))
-
-        for label, payload in rows:
-            b, a, d = payload["before"], payload["after"], payload["delta"]
-            if b is None or a is None or d is None:
-                print(f"{label}: (unavailable)")
-            else:
-                print(f"{label}: {b:.1f} -> {a:.1f} ({d:+.1f})")
+    def describe_referrers(obj: Any) -> List[str]:
+        reasons = [f"variable '{n}'" for n, v in list(ns.items()) if v is obj]
+        if out_cache is not None:
+            reasons += [
+                f"IPython output cache Out[{k}]"
+                for k, v in list(out_cache.items())
+                if v is obj
+            ]
+        if displayhook is not None:
+            for attr in ("_", "__", "___"):
+                if getattr(displayhook, attr, None) is obj:
+                    reasons.append(f"IPython display hook ({attr})")
+                    break
+            last = getattr(shell, "last_execution_result", None)
+            if last is not None and getattr(last, "result", None) is obj:
+                reasons.append("IPython previous cell result")
+        if not reasons:
+            reasons.append("another object (for example a list, dict, or attribute)")
+        return reasons
 
     # Memory snapshot before
     want_rss = memory_mode == "all"
     mem_before_proc = get_process_mem_mb() if (track_memory and want_rss) else None
-    mem_before_df = get_total_df_mem_mb(ns) if track_memory else None
+    mem_before_avail = get_available_mb() if (track_memory and want_rss) else None
+    mem_before_df = total_df_mb(ns) if track_memory else None
 
     # Collect active DataFrames
-    active = {}
-    for name, obj in ns.items():
-        if isinstance(obj, pd.DataFrame):
-            if (not include_ipython_cache) and is_ipython_cache_name(name):
-                continue
-            active[name] = obj
-    active_names = sorted(active.keys())
+    active_names = df_names(ns)
+    sizes_mb: Dict[str, Optional[float]] = {}
+    if track_memory:
+        size_by_id: Dict[int, Optional[float]] = {}
+        for name in active_names:
+            obj = ns[name]
+            if id(obj) not in size_by_id:
+                size_by_id[id(obj)] = _df_mem_mb(obj)
+            sizes_mb[name] = size_by_id[id(obj)]
+        obj = None  # do not keep the last DataFrame alive
 
-    # Determine deletions
-    to_delete = sorted(
-        [name for name in active.keys() if del_dataframes and name not in keep]
-    )
+    # When each DataFrame was created: a tracked stamp if available, otherwise
+    # the notebook cell that last assigned the name
+    inputs = ns.get("_ih") if in_shell_ns else None
+    if not isinstance(inputs, list):
+        inputs = None
+    created_info: Dict[str, Dict[str, Any]] = {}
+    for name in active_names:
+        entry = _DF_CREATED.get(id(ns[name]))
+        if (
+            entry is not None
+            and entry["ref"]() is ns[name]
+            and entry["created"] is not None
+        ):
+            created_info[name] = {
+                "created": entry["created"].isoformat(sep=" ", timespec="seconds"),
+                "cell": entry["cell"],
+                "source": "tracked",
+            }
+        else:
+            cell = _cell_from_history(name, inputs) if inputs else None
+            created_info[name] = {
+                "created": None,
+                "cell": cell,
+                "source": "history" if cell is not None else None,
+            }
+    entry = None
+    show_created = any(i["source"] is not None for i in created_info.values())
+
+    # Determine deletions (planned for a real run or a dry run)
+    plan = del_dataframes or dry_run
+    to_delete = sorted(name for name in active_names if plan and name not in keep)
 
     # Perform deletions
-    deleted = []
-    if del_dataframes and (not dry_run):
+    deleted: List[str] = []
+    freed: List[str] = []
+    still_referenced: Dict[str, List[str]] = {}
+    freed_mb = 0.0
+
+    if del_dataframes and not dry_run and to_delete:
+        # Weak references let us check afterward whether each object was freed
+        # without keeping it alive ourselves.
+        refs: Dict[int, Any] = {}
+        names_by_id: Dict[int, List[str]] = {}
+        size_by_obj: Dict[int, Optional[float]] = {}
+        for name in to_delete:
+            obj = ns[name]
+            key = id(obj)
+            names_by_id.setdefault(key, []).append(name)
+            if key not in refs:
+                try:
+                    refs[key] = weakref.ref(obj)
+                except TypeError:  # pragma: no cover
+                    refs[key] = None
+                size_by_obj[key] = sizes_mb.get(name) if track_memory else None
+
         for name in to_delete:
             if name in ns:
                 ns.pop(name, None)
                 deleted.append(name)
-        if run_gc and deleted:
+
+        # Release the output cache's hidden references to the deleted objects
+        if include_ipython_cache and in_shell_ns:
+            if out_cache is not None:
+                for k in [k for k, v in out_cache.items() if id(v) in names_by_id]:
+                    out_cache.pop(k, None)
+            # IPython keeps its own copies of the cache names in user_ns_hidden
+            hidden = getattr(shell, "user_ns_hidden", None)
+            if isinstance(hidden, dict):
+                for k in [
+                    k
+                    for k, v in hidden.items()
+                    if _is_ipython_cache_name(k) and id(v) in names_by_id
+                ]:
+                    hidden.pop(k, None)
+            if displayhook is not None:
+                for attr in ("_", "__", "___"):
+                    if id(getattr(displayhook, attr, None)) in names_by_id:
+                        setattr(displayhook, attr, "")
+            # The previous cell's result object also holds its output value
+            last = getattr(shell, "last_execution_result", None)
+            if last is not None and id(getattr(last, "result", None)) in names_by_id:
+                last.result = None
+            last = None
+        obj = None
+
+        if run_gc:
             gc.collect()
+
+        for key, names in names_by_id.items():
+            ref = refs.get(key)
+            alive = ref() if ref is not None else None
+            if ref is not None and alive is None:
+                freed.extend(names)
+                freed_mb += size_by_obj.get(key) or 0.0
+            else:
+                reasons = (
+                    describe_referrers(alive)
+                    if alive is not None
+                    else ["unknown (object does not support weak references)"]
+                )
+                for name in names:
+                    still_referenced[name] = reasons
+            alive = None
+
     deleted = sorted(deleted)
+    freed = sorted(freed)
 
     # Remaining
-    remaining = []
-    if del_dataframes:
-        remaining = sorted(
-            name
-            for name, obj in ns.items()
-            if isinstance(obj, pd.DataFrame)
-            and (include_ipython_cache or not is_ipython_cache_name(name))
-        )
+    remaining = df_names(ns) if plan else []
+
+    # Column type savings for the DataFrames that are kept
+    dtype_savings: List[Dict[str, Any]] = []
+    dtype_suggestions: Dict[str, Dict[Any, str]] = {}
+    if suggest_dtypes:
+        seen_ids = set()
+        for name in remaining if plan else active_names:
+            target = ns.get(name)
+            if not isinstance(target, pd.DataFrame) or id(target) in seen_ids:
+                continue
+            seen_ids.add(id(target))
+            for row in _estimate_dtype_savings(target):
+                row = dict(row, dataframe=name)
+                dtype_savings.append(row)
+                if not row["lossy"]:
+                    dtype_suggestions.setdefault(name, {})[row["column"]] = row["to"]
+        target = None
+        dtype_savings.sort(key=lambda r: -r["saves_mb"])
+    lossless_mb = sum(r["saves_mb"] for r in dtype_savings if not r["lossy"])
+    lossy_mb = sum(r["saves_mb"] for r in dtype_savings if r["lossy"])
+    # Display at most 15 rows, skipping columns whose savings round to zero
+    shown_dtype_rows = [r for r in dtype_savings if r["saves_mb"] >= 0.05][:15]
 
     # Memory snapshot after
     mem_after_proc = get_process_mem_mb() if (track_memory and want_rss) else None
-    mem_after_df = get_total_df_mem_mb(ns) if track_memory else None
+    mem_after_avail = get_available_mb() if (track_memory and want_rss) else None
+    mem_after_df = total_df_mb(ns) if track_memory else None
 
     memory = None
     if track_memory:
@@ -1963,27 +2343,215 @@ def del_inactive_dataframes(
                 "after": mem_after_df,
                 "delta": _delta(mem_before_df, mem_after_df),
             },
+            "freed_mb": freed_mb,
             "mode": memory_mode,
         }
-
         if want_rss:
             memory["process_mb"] = {
                 "before": mem_before_proc,
                 "after": mem_after_proc,
                 "delta": _delta(mem_before_proc, mem_after_proc),
             }
+            memory["available_mb"] = {
+                "before": mem_before_avail,
+                "after": mem_after_avail,
+                "delta": _delta(mem_before_avail, mem_after_avail),
+            }
 
-    # Output
+    # Output helpers
+    def fmt_size(name: str) -> str:
+        mb = sizes_mb.get(name)
+        return "n/a" if mb is None else f"{mb:,.1f}"
+
+    def fmt_created(name: str) -> str:
+        info = created_info.get(name, {})
+        if info.get("source") == "tracked":
+            cell = info.get("cell")
+            return info["created"] + (f" (cell {cell})" if cell is not None else "")
+        if info.get("source") == "history":
+            return f"cell {info['cell']}"
+        return "unknown"
+
+    def ordered_active() -> List[str]:
+        order = sort_by
+        if order == "created" and not show_created:
+            order = "size"  # no creation information (for example, a script)
+        if order == "size" and track_memory:
+            return sorted(active_names, key=lambda n: -(sizes_mb.get(n) or 0.0))
+        if order == "created":
+
+            def created_key(n: str):
+                info = created_info[n]
+                cell = info["cell"]
+                return (
+                    info["source"] is None,
+                    cell if cell is not None else 0,
+                    info["created"] or "",
+                    n,
+                )
+
+            return sorted(active_names, key=created_key)
+        return active_names
+
+    def memory_rows(mem: Dict[str, Any]):
+        rows = []
+        if mem.get("mode") == "all":
+            if "process_mb" in mem:
+                rows.append(("Process RSS", mem["process_mb"]))
+            if "available_mb" in mem:
+                rows.append(("Available RAM", mem["available_mb"]))
+        rows.append(("DataFrames in namespace", mem["dataframes_mb"]))
+        return rows
+
+    def make_rich_table(
+        title: str, names: Iterable[str], color: str, sizes=False, created=False
+    ):
+        table = Table(title=title)
+        table.add_column("DataFrame Name", justify="left", style=color, no_wrap=True)
+        if sizes:
+            table.add_column("Size (MB)", justify="right")
+        if created:
+            table.add_column("Created", no_wrap=True)
+        for n in names:
+            cells = [n]
+            if sizes:
+                cells.append(fmt_size(n))
+            if created:
+                cells.append(fmt_created(n))
+            table.add_row(*cells)
+        return table
+
+    def dtype_footer() -> List[str]:
+        lines = []
+        if len(shown_dtype_rows) < len(dtype_savings):
+            lines.append(
+                f"Showing {len(shown_dtype_rows)} of {len(dtype_savings)} columns "
+                "(the largest savings); all are in the returned 'dtype_savings'."
+            )
+        total = f"Estimated savings: {lossless_mb:,.1f} MB without losing information"
+        if lossy_mb > 0:
+            total += f", plus {lossy_mb:,.1f} MB more with float32 (lossy)"
+        lines.append(total + ".")
+        if dtype_suggestions:
+            name = next(iter(dtype_suggestions))
+            lines.append(
+                "Apply one column at a time to limit extra memory, for example: "
+                f"for col, dtype in summary['dtype_suggestions']['{name}'].items(): "
+                f"{name}[col] = {name}[col].astype(dtype)"
+            )
+        return lines
+
+    def fmt_to(row: Dict[str, Any]) -> str:
+        return f"{row['to']} (lossy)" if row["lossy"] else row["to"]
+
+    def make_rich_dtype_table():
+        table = Table(title="Column Type Savings (estimated)")
+        for label, justify in [
+            ("DataFrame", "left"),
+            ("Column", "left"),
+            ("From", "left"),
+            ("To", "left"),
+            ("Now (MB)", "right"),
+            ("After (MB)", "right"),
+            ("Saves (MB)", "right"),
+        ]:
+            table.add_column(label, justify=justify)
+        for r in shown_dtype_rows:
+            table.add_row(
+                r["dataframe"],
+                str(r["column"]),
+                r["from"],
+                fmt_to(r),
+                f"{r['current_mb']:,.1f}",
+                f"{r['estimated_mb']:,.1f}",
+                f"{r['saves_mb']:,.1f}",
+            )
+        return table
+
+    def make_rich_still_table():
+        table = Table(title="Deleted But Still in Memory")
+        table.add_column("DataFrame Name", style="yellow", no_wrap=True)
+        table.add_column("Still referenced by")
+        for n in sorted(still_referenced):
+            table.add_row(n, "; ".join(still_referenced[n]))
+        return table
+
+    def make_rich_memory_table(mem: Dict[str, Any]):
+        table = Table(title="Memory Usage (MB)")
+        table.add_column("Metric", no_wrap=True)
+        table.add_column("Before", justify="right")
+        table.add_column("After", justify="right")
+        table.add_column("Delta", justify="right")
+        for label, payload in memory_rows(mem):
+            b, a, d = payload["before"], payload["after"], payload["delta"]
+            if b is None or a is None or d is None:
+                table.add_row(label, "n/a", "n/a", "n/a")
+            else:
+                table.add_row(label, f"{b:,.1f}", f"{a:,.1f}", f"{d:+,.1f}")
+        return table
+
+    def plain_rule(title: str) -> None:
+        print("\n" + "=" * len(title))
+        print(title)
+        print("=" * len(title))
+
+    def plain_list(
+        title: str, names: Iterable[str], sizes=False, created=False
+    ) -> None:
+        print(title)
+        names = list(names)
+        if not names:
+            print("  (none)")
+            return
+        for n in names:
+            extras = []
+            if sizes:
+                extras.append(f"{fmt_size(n)} MB")
+            if created:
+                extras.append(f"created {fmt_created(n)}")
+            print(f"  - {n} ({', '.join(extras)})" if extras else f"  - {n}")
+
+    def plain_dtype_block() -> None:
+        plain_rule("Column Type Savings (estimated)")
+        if not dtype_savings:
+            print("No cheaper column types found.")
+            return
+        for r in shown_dtype_rows:
+            print(
+                f"  - {r['dataframe']}.{r['column']}: {r['from']} -> {fmt_to(r)}, "
+                f"{r['current_mb']:,.1f} -> {r['estimated_mb']:,.1f} MB "
+                f"(saves {r['saves_mb']:,.1f})"
+            )
+        for line in dtype_footer():
+            print(line)
+
+    def plain_memory_block(mem: Dict[str, Any]) -> None:
+        plain_rule("Memory Usage (MB)")
+        for label, payload in memory_rows(mem):
+            b, a, d = payload["before"], payload["after"], payload["delta"]
+            if b is None or a is None or d is None:
+                print(f"{label}: (unavailable)")
+            else:
+                print(f"{label}: {b:,.1f} -> {a:,.1f} ({d:+,.1f})")
+        if deleted:
+            print(f"Confirmed freed by deletion: {mem['freed_mb']:,.1f} MB")
+
+    ran_deletion = del_dataframes and not dry_run
+
     if verbose:
         if used_rich:
             console = Console()
-
             console.rule("[bold cyan]Active DataFrames[/bold cyan]")
             console.print(
-                make_rich_table("Current Active DataFrames", active_names, "magenta")
+                make_rich_table(
+                    "Current Active DataFrames",
+                    ordered_active(),
+                    "magenta",
+                    sizes=track_memory,
+                    created=show_created,
+                )
             )
-
-            if del_dataframes:
+            if plan:
                 console.rule("[bold yellow]Planned Deletions[/bold yellow]")
                 if to_delete:
                     console.print(
@@ -1993,8 +2561,7 @@ def del_inactive_dataframes(
                     )
                 else:
                     console.print("[dim]No DataFrames match deletion criteria.[/dim]")
-
-                if dry_run:
+                if not ran_deletion:
                     console.print(
                         "[dim]Dry run enabled. No DataFrames were deleted.[/dim]"
                     )
@@ -2006,44 +2573,81 @@ def del_inactive_dataframes(
                         )
                     else:
                         console.print("[dim]No DataFrames were deleted.[/dim]")
-
+                    if still_referenced:
+                        console.print(make_rich_still_table())
+                        if not include_ipython_cache and any(
+                            "IPython" in r
+                            for rs in still_referenced.values()
+                            for r in rs
+                        ):
+                            console.print(
+                                "[dim]Rerun with include_ipython_cache=True to "
+                                "release DataFrames held by the output cache.[/dim]"
+                            )
                 console.rule("[bold green]Remaining DataFrames[/bold green]")
                 console.print(
                     make_rich_table("Remaining Active DataFrames", remaining, "green")
                 )
-
             if track_memory and memory is not None:
                 console.rule("[bold blue]Memory[/bold blue]")
                 console.print(make_rich_memory_table(memory))
-
+                if deleted:
+                    console.print(
+                        f"Confirmed freed by deletion: {memory['freed_mb']:,.1f} MB"
+                    )
+            if suggest_dtypes:
+                console.rule("[bold magenta]Column Types[/bold magenta]")
+                if dtype_savings:
+                    console.print(make_rich_dtype_table())
+                    for line in dtype_footer():
+                        # markup=False: keep "[col]" in the code hint literal
+                        console.print(
+                            line, soft_wrap=True, markup=False, highlight=False
+                        )
+                else:
+                    console.print("[dim]No cheaper column types found.[/dim]")
         else:
             plain_rule("Active DataFrames")
-            plain_list("Current Active DataFrames:", active_names)
-
-            if del_dataframes:
+            plain_list(
+                "Current Active DataFrames:",
+                ordered_active(),
+                sizes=track_memory,
+                created=show_created,
+            )
+            if plan:
                 plain_rule("Planned Deletions")
                 plain_list("DataFrames Marked for Deletion:", to_delete)
-
-                if dry_run:
+                if not ran_deletion:
                     print("Dry run enabled. No DataFrames were deleted.")
                 else:
                     plain_rule("Deleted DataFrames")
                     plain_list("Deleted DataFrames:", deleted)
-
+                    if still_referenced:
+                        print("Deleted but still in memory:")
+                        for n in sorted(still_referenced):
+                            print(f"  - {n}: {'; '.join(still_referenced[n])}")
                 plain_rule("Remaining DataFrames")
                 plain_list("Remaining Active DataFrames:", remaining)
-
             if track_memory and memory is not None:
                 plain_memory_block(memory)
+            if suggest_dtypes:
+                plain_dtype_block()
 
     return {
         "active": active_names,
         "to_delete": to_delete,
         "deleted": deleted,
-        "remaining": remaining if del_dataframes else [],
+        "freed": freed,
+        "still_referenced": still_referenced,
+        "remaining": remaining,
+        "sizes_mb": sizes_mb,
+        "created": created_info,
+        "dtype_savings": dtype_savings,
+        "dtype_suggestions": dtype_suggestions,
         "used_rich": used_rich,
         "memory": memory,
     }
+
 
 ################################################################################
 ############################## Outlier Detection ###############################
