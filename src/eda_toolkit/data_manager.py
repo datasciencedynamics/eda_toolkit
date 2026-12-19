@@ -1483,14 +1483,219 @@ def generate_table1(
 ################################################################################
 
 
+class _MissingKey:
+    """Stands in for a missing value while grouping and sorting."""
+
+    def __repr__(self) -> str:
+        return "<missing>"
+
+
+_MISSING = _MissingKey()
+
+
+def _sort_frame(frame: pd.DataFrame, by: List[str], **kwargs) -> pd.DataFrame:
+    """Sort by `by`: numbers in numeric order, missing values last, and
+    columns of mixed types in text order."""
+
+    def key(s: pd.Series) -> pd.Series:
+        if s.dtype != object:
+            return s
+        return s.map(lambda v: (1, "") if v is _MISSING else (0, v))
+
+    def text_key(s: pd.Series) -> pd.Series:
+        return s.map(lambda v: (1, "") if v is _MISSING else (0, str(v)))
+
+    try:
+        return frame.sort_values(by=by, key=key, kind="stable", **kwargs)
+    except TypeError:
+        return frame.sort_values(by=by, key=text_key, kind="stable", **kwargs)
+
+
+def _independence_test(counts: pd.DataFrame) -> Dict[str, Any]:
+    """
+    Chi-square test of independence on a two-way table of counts, with
+    Cramer's V, expected counts, and adjusted standardized residuals.
+    Fisher's exact test replaces the p-value for a 2x2 table with an
+    expected count below 5.
+    """
+    observed = counts.to_numpy(dtype=float)
+    n = observed.sum()
+    row_tot = observed.sum(axis=1, keepdims=True)
+    col_tot = observed.sum(axis=0, keepdims=True)
+    expected = row_tot @ col_tot / n
+    n_rows, n_cols = observed.shape
+
+    result: Dict[str, Any] = {
+        "test": None,
+        "statistic": None,
+        "dof": None,
+        "p_value": None,
+        "cramers_v": None,
+        "strength": None,
+        "odds_ratio": None,
+        "n": int(n),
+        "n_cells": int(observed.size),
+        "cells_expected_below_5": int((expected < 5).sum()),
+        "min_expected": float(expected.min()),
+        "warning": None,
+        "yates_correction": n_rows == 2 and n_cols == 2,
+    }
+
+    if n_rows < 2 or n_cols < 2:
+        result["warning"] = (
+            "Each column needs at least two categories for a test of "
+            "independence."
+        )
+        return {"summary": result, "expected": expected, "residuals": None}
+
+    # Pearson chi-square with scipy's default settings, as in generate_table1:
+    # Yates' continuity correction is applied when dof = 1 (a 2x2 table).
+    chi2, p, dof, _ = chi2_contingency(observed)
+    # Cramer's V is defined on the uncorrected statistic
+    chi2_raw = chi2_contingency(observed, correction=False)[0]
+    result.update(
+        test="chi-square",
+        statistic=float(chi2),
+        dof=int(dof),
+        p_value=float(p),
+        cramers_v=float(np.sqrt(chi2_raw / (n * (min(n_rows, n_cols) - 1)))),
+    )
+
+    # Adjusted standardized residuals: approximately standard normal under
+    # independence, so values beyond about +/-2 mark notable cells
+    with np.errstate(divide="ignore", invalid="ignore"):
+        residuals = (observed - expected) / np.sqrt(
+            expected * (1 - row_tot / n) * (1 - col_tot / n)
+        )
+
+    share_low = result["cells_expected_below_5"] / result["n_cells"]
+    if n_rows == 2 and n_cols == 2 and result["min_expected"] < 5:
+        odds_ratio, p_fisher = fisher_exact(observed)
+        result.update(
+            test="Fisher's exact", p_value=float(p_fisher), odds_ratio=float(odds_ratio)
+        )
+    elif result["min_expected"] < 1 or share_low > 0.2:
+        result["warning"] = (
+            f"{result['cells_expected_below_5']} of {result['n_cells']} cells "
+            f"({share_low:.0%}) have an expected count below 5 (smallest "
+            f"{result['min_expected']:.2f}), so the chi-square p-value may be "
+            "unreliable. Consider combining rare categories."
+        )
+    # Strength of the association in words, using Cohen's guidelines for
+    # Cramer's V, which depend on the smaller table dimension
+    result["strength"] = _cramers_v_strength(
+        result["cramers_v"], min(n_rows, n_cols) - 1
+    )
+    return {"summary": result, "expected": expected, "residuals": residuals}
+
+
+def _cramers_v_strength(v: float, df_star: int) -> str:
+    """
+    'negligible', 'small', 'medium', or 'large', by Cohen's (1988) guidelines
+    for w (0.1, 0.3, 0.5), divided by sqrt(min(rows, columns) - 1) to apply
+    them to Cramer's V.
+    """
+    scale = np.sqrt(max(df_star, 1))
+    if v >= 0.5 / scale:
+        return "large"
+    if v >= 0.3 / scale:
+        return "medium"
+    if v >= 0.1 / scale:
+        return "small"
+    return "negligible"
+
+
+def _format_p(p: float) -> str:
+    if p < 0.001:
+        return f"< 0.001 ({p:.2e})"
+    return f"{p:.3f}"
+
+
+def _print_independence_summary(
+    summary: Dict[str, Any], a: str, b: str, table: pd.DataFrame
+) -> None:
+    """Plain-language summary of the test printed by contingency_table."""
+    title = f"Test of independence: {a} vs {b}"
+    print(title)
+    print("-" * len(title))
+    if summary.get("n_missing_dropped"):
+        print(
+            f"{summary['n_missing_dropped']:,} rows with a missing value were "
+            "left out (include_missing=True keeps them as a category)."
+        )
+    if summary["test"] is None:
+        print(summary["warning"])
+        print()
+        return
+
+    p = summary["p_value"]
+    significant = p < 0.05
+    if summary["test"] == "chi-square":
+        print(
+            f"Chi-square({summary['dof']}) = {summary['statistic']:,.2f}"
+            + (" (Yates-corrected)" if summary.get("yates_correction") else "")
+            + f", n = {summary['n']:,}"
+        )
+    else:
+        print(
+            f"Fisher's exact test (2x2 table with small expected counts), "
+            f"odds ratio = {summary['odds_ratio']:.2f}, n = {summary['n']:,}"
+        )
+    print(
+        f"p-value: {_format_p(p)}: "
+        + (
+            "statistically significant at the 0.05 level. An association this "
+            "strong would be unlikely if the two columns were unrelated."
+            if significant
+            else "not statistically significant at the 0.05 level. The data "
+            "are consistent with the two columns being unrelated."
+        )
+    )
+    print(
+        f"Cramer's V: {summary['cramers_v']:.3f} ({summary['strength']} "
+        "association; 0 = none, 1 = perfect)"
+    )
+    if significant and summary["strength"] in ("negligible", "small"):
+        print(
+            "Note: with large samples, even weak associations are "
+            "statistically significant. Judge importance by Cramer's V and "
+            "the residuals."
+        )
+
+    body = table.iloc[:-1]
+    residuals = body["Adj. Residual"]
+    if residuals.notna().any():
+        # Largest absolute residual; on a tie (as in any two-level column),
+        # prefer the positive one, which reads as "more than expected"
+        order = pd.DataFrame(
+            {"abs": residuals.abs(), "value": residuals}
+        ).sort_values(["abs", "value"], ascending=False)
+        top = body.loc[order.index[0]]
+        direction = "more" if top["Adj. Residual"] > 0 else "fewer"
+        print(
+            f"Largest departure: {a} = {top[a]}, {b} = {top[b]} "
+            f"({int(top['Total']):,} observed vs {top['Expected']:,.1f} "
+            f"expected, {direction} than if unrelated; adjusted residual "
+            f"{top['Adj. Residual']:+.2f})"
+        )
+    if summary["warning"]:
+        print(f"Warning: {summary['warning']}")
+    print()
+
+
 def contingency_table(
     df: pd.DataFrame,
     cols: Optional[Union[str, List[str]]] = None,
     sort_by: int = 0,
-) -> pd.DataFrame:
+    test: bool = False,
+    missing_label: str = "Missing",
+    include_missing: bool = False,
+    verbose: bool = True,
+) -> Union[pd.DataFrame, Tuple[pd.DataFrame, Dict[str, Any]]]:
     """
     Create a contingency table from one or more columns in a DataFrame, with
-    options to sort the results.
+    options to sort the results and, for two columns, to test whether they
+    are associated.
 
     Parameters:
     -----------
@@ -1502,21 +1707,78 @@ def contingency_table(
         for multiple columns. At least one column must be provided.
 
     sort_by : int, optional (default=0)
-        Sorting option for the results. Enter 0 to sort the results by the
-        column group(s) specified in `cols`, or enter 1 to sort the results
-        by the 'Total' column in descending order.
+        Sorting option for the results:
+        - 0: by the column group(s) in `cols` (numbers in numeric order,
+          missing values last)
+        - 1: by the 'Total' column, in descending order
+        - 2: by the absolute adjusted residual, in descending order, so the
+          combinations that depart most from independence come first
+          (requires `test=True`)
+
+    test : bool, optional (default=False)
+        For exactly two columns, run a chi-square test of independence and
+        return its results together with the table. The table gains:
+        - 'Expected': the count expected if the two columns were independent
+        - 'Adj. Residual': the adjusted standardized residual,
+          (observed - expected) / sqrt(expected * (1 - row share) *
+          (1 - column share)). It is approximately standard normal under
+          independence, so values beyond about +/-2 mark combinations that
+          occur more (positive) or less (negative) often than independence
+          predicts.
+        Combinations that never occur are added with a Total of 0, because
+        they are part of the test. Rows with a missing value in either
+        column are left out of the table and the test, unless
+        `include_missing=True`.
+
+        The chi-square test uses scipy's defaults, the same as
+        `generate_table1`: Yates' continuity correction is applied to a 2x2
+        table, and Cramer's V is computed from the uncorrected statistic. For a 2x2
+        table with an expected count below 5, the p-value comes from Fisher's
+        exact test instead. With large samples almost any association is
+        statistically significant, so read Cramer's V (0 = no association,
+        1 = perfect association) and the residuals, not only the p-value.
+
+    missing_label : str, optional (default="Missing")
+        Label shown for missing values in the grouping columns.
+
+    include_missing : bool, optional (default=False)
+        Only used with `test=True`. If False, rows with a missing value in
+        either column are dropped before the table is built and the test is
+        run, as `generate_table1` does; the number dropped is reported in the
+        results ("n_missing_dropped") and the printed summary. If True,
+        missing values are kept and tested as their own category, labeled
+        with `missing_label`.
+
+    verbose : bool, optional (default=True)
+        With `test=True`, print a plain-language summary of the test: the
+        p-value and whether it is statistically significant at the 0.05
+        level, Cramer's V with a strength label (negligible, small, medium,
+        or large, by Cohen's guidelines), the combination that departs most
+        from independence, and any warning about small expected counts.
+        Set to False to only return the results.
 
     Returns:
     --------
-    pandas.DataFrame
-        A DataFrame containing the contingency table with the specified columns,
-        a 'Total' column representing the count of occurrences, and a
-        'Percentage' column representing the percentage of the total count.
+    pandas.DataFrame, or (pandas.DataFrame, dict) when `test=True`
+        A DataFrame containing the contingency table with the specified
+        columns, a 'Total' column representing the count of occurrences, and
+        a 'Percentage' column representing the percentage of the total count.
+        The last row holds the overall totals.
+
+        With `test=True`, also a dict with keys: "test" ("chi-square" or
+        "Fisher's exact"), "statistic", "dof", "p_value", "cramers_v",
+        "odds_ratio" (Fisher's exact only), "strength" (Cramer's V in words),
+        "n", "n_missing_dropped", "yates_correction", "n_cells",
+        "cells_expected_below_5", "min_expected", and "warning" (None, or a
+        message when the expected counts are too small for the chi-square
+        approximation).
 
     Raises:
     -------
     ValueError
-        If no columns are specified in `cols`, or if `sort_by` is not 0 or 1.
+        If no columns are specified in `cols`, if `sort_by` is not 0, 1, or 2,
+        if `sort_by=2` is used without `test=True`, or if `test=True` is used
+        with a number of columns other than two.
 
     """
 
@@ -1524,67 +1786,118 @@ def contingency_table(
     if not cols or (isinstance(cols, list) and not cols):
         raise ValueError("At least one DataFrame column must be specified.")
 
-    # Ensure sort_by is either 0 or 1
-    if sort_by not in [0, 1]:
-        raise ValueError("`sort_by` must be 0 or 1.")
-
     # Convert single column to list
     if isinstance(cols, str):
         cols = [cols]
+    cols = list(cols)
 
-    # Ensure df is an independent copy to avoid SettingWithCopyWarning
-    df = df.copy(deep=True)
-
-    # Convert categorical columns to string to avoid fillna issue
-    for col in cols:
-        if df[col].dtype.name == "category":
-            df[col] = df[col].astype(str)
-
-    # Convert all values in dataframe to object
-    # then fill NA values in the dataframe with empty spaces
-    df = df.astype(str).fillna("")
-
-    # Create the contingency table with observed=True
-    cont_df = (
-        df.groupby(cols, observed=True)
-        .size()
-        .reset_index(
-            name="Total",
+    if sort_by not in [0, 1, 2]:
+        raise ValueError("`sort_by` must be 0, 1, or 2.")
+    if sort_by == 2 and not test:
+        raise ValueError("`sort_by=2` sorts by residuals and requires `test=True`.")
+    if test and len(cols) != 2:
+        raise ValueError(
+            "`test=True` needs exactly two columns: a test of independence "
+            "compares one column with another."
         )
+
+    # For the test, drop rows with a missing value in either column unless
+    # they are to be tested as their own category (generate_table1 drops them)
+    n_missing_dropped = 0
+    if test and not include_missing:
+        complete = df[cols].notna().all(axis=1)
+        n_missing_dropped = int((~complete).sum())
+        if n_missing_dropped:
+            df = df.loc[complete, cols]
+
+    # Work on the requested columns only (no copy of the whole DataFrame).
+    # Missing values become a placeholder so they group as their own
+    # category; only columns that have missing values are converted.
+    data = pd.DataFrame(
+        {
+            c: (
+                df[c].astype(object).where(df[c].notna(), _MISSING)
+                if df[c].isna().any()
+                else df[c]
+            )
+            for c in cols
+        },
+        index=df.index,
+    )
+    n_rows = len(data)
+
+    cont_df = data.groupby(cols, observed=True, sort=False).size().reset_index(
+        name="Total"
     )
 
+    summary = None
+    if test:
+        a, b = cols
+        counts = cont_df.set_index(cols)["Total"].unstack(fill_value=0)
+        stats = _independence_test(counts)
+        summary = stats["summary"]
+        summary["n_missing_dropped"] = n_missing_dropped
+        # Long format with every combination, including those never observed
+        index = pd.MultiIndex.from_product([counts.index, counts.columns], names=cols)
+        residuals = stats["residuals"]
+        cont_df = pd.DataFrame(
+            {
+                "Total": counts.to_numpy().ravel(),
+                "Expected": stats["expected"].ravel(),
+                "Adj. Residual": (
+                    residuals.ravel()
+                    if residuals is not None
+                    else np.full(counts.size, np.nan)
+                ),
+            },
+            index=index,
+        ).reset_index()
+
     # Calculate the percentage
-    cont_df["Percentage"] = 100 * cont_df["Total"] / len(df)
+    cont_df["Percentage"] = 100 * cont_df["Total"] / n_rows if n_rows else 0.0
 
     # Sort values based on provided sort_by parameter
     if sort_by == 0:
-        cont_df = cont_df.sort_values(by=cols)
+        cont_df = _sort_frame(cont_df, cols)
     elif sort_by == 1:
-        cont_df = cont_df.sort_values(by="Total", ascending=False)
+        cont_df = cont_df.sort_values(by="Total", ascending=False, kind="stable")
+    else:
+        cont_df = cont_df.assign(_abs=cont_df["Adj. Residual"].abs())
+        cont_df = cont_df.sort_values(
+            by="_abs", ascending=False, kind="stable", na_position="last"
+        ).drop(columns="_abs")
 
-    # Convert categorical columns to string to avoid fillna issue
-    cont_df[cols] = cont_df[cols].astype(str)
+    # Labels: missing values get `missing_label`; all labels shown as text
+    for col in cols:
+        cont_df[col] = cont_df[col].map(
+            lambda v: missing_label if v is _MISSING else str(v)
+        )
 
     # Results for all groups
-    all_groups = pd.DataFrame(
-        [
-            {
-                **{col: "" for col in cols},
-                "Total": cont_df["Total"].sum(),
-                "Percentage": cont_df["Percentage"].sum(),
-            }
-        ]
-    )
+    total_row = {
+        **{col: "" for col in cols},
+        "Total": cont_df["Total"].sum(),
+        "Percentage": cont_df["Percentage"].sum(),
+    }
+    if test:
+        total_row["Expected"] = cont_df["Expected"].sum()
+        total_row["Adj. Residual"] = np.nan
 
-    # Combine results
+    order = cols + ["Total"] + (["Expected", "Adj. Residual"] if test else []) + [
+        "Percentage"
+    ]
     c_table = pd.concat(
-        [cont_df.fillna(""), all_groups.fillna("")],
-        ignore_index=True,
+        [cont_df[order], pd.DataFrame([total_row])[order]], ignore_index=True
     )
 
-    # Update GroupPct to reflect as a percentage rounded to 2 decimal places
+    # Round for display
     c_table["Percentage"] = c_table["Percentage"].round(2)
-
+    if test:
+        c_table["Expected"] = c_table["Expected"].round(2)
+        c_table["Adj. Residual"] = c_table["Adj. Residual"].round(2)
+        if verbose:
+            _print_independence_summary(summary, cols[0], cols[1], c_table)
+        return c_table, summary
     return c_table
 
 
